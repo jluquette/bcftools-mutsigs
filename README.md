@@ -4,8 +4,9 @@ A [bcftools](https://github.com/samtools/bcftools) plugin that annotates every
 genotype with its [SigProfilerMatrixGenerator](https://github.com/AlexandrovLab/SigProfilerMatrixGenerator)
 mutation channel, and can also write the channels x samples count matrix.
 
-Status: **SBS96** is implemented and matches SigProfilerMatrixGenerator 1.6.0
-exactly on the randomized comparison in `test/spmg/`. ID83 is next.
+Status: **SBS96** and **ID83** are implemented and match
+SigProfilerMatrixGenerator 1.6.0 exactly on the randomized comparison in
+`test/spmg/`. Transcriptional strand (T/U/B/N) is next.
 
 ## Why per genotype
 
@@ -13,13 +14,17 @@ The annotation is a FORMAT field, not INFO: at a multi-allelic site, samples
 carrying different ALT alleles get different channels.
 
 ```
-#CHROM POS REF ALT    FORMAT    A                        B
-1      9   C   A,T,G  GT:SBS96  1/2:G[C>A]C,G[C>T]C      2/3:G[C>T]C,G[C>G]C
-1      5   A   G      GT:SBS96  0/1:G[T>C]A              0/0:.
+#CHROM POS REF ALT    FORMAT          A                            B
+1      9   C   A,T,G  GT:SBS96        1/2:G[C>A]C,G[C>T]C          2/3:G[C>T]C,G[C>G]C
+1      28  G   A,GT   GT:SBS96:ID83   1/2:T[C>T]G:1_Ins_T_0        0/2:.:1_Ins_T_0
+1      22  GCAT G     GT:ID83         0/0:.                        0/1:3_Del_M_1
 ```
 
-Each sample gets one label per distinct ALT allele in its GT. Genotypes with
-no classifiable substitution are `.`.
+Each sample gets one label per distinct ALT allele in its GT, in the SBS96
+and ID83 FORMAT fields. Genotypes with nothing classifiable are `.`.
+Because `:` separates FORMAT fields in VCF, ID83 labels are written with `_`
+in the VCF (`1_Del_C_0` is SigProfiler's `1:Del:C:0`); the matrix and list
+outputs use SigProfiler's own spelling.
 
 ## Build
 
@@ -44,55 +49,89 @@ Alternatively, copy `plugins/mutsigs.c` into `bcftools-X.Y/plugins/` and run
 ## Usage
 
 ```sh
-bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa [-s] [-m sbs96.tsv]
+bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa [-s] [-m counts] [-l mutations.tsv]
 ```
 
 | Option | Meaning |
 | --- | --- |
 | `-f, --fasta-ref FILE` | Reference FASTA (indexed with `.fai`, created if missing). Required. |
+| `-t, --types LIST` | Channel sets to annotate, `SBS96`, `ID83` or both (default both). |
 | `-s, --split-mnv` | Split 2 bp substitutions into two SBSs, as SigProfilerMatrixGenerator does. Off by default. |
-| `-m, --matrix FILE` | Also write a 96 x samples matrix in SigProfilerMatrixGenerator's `SBS96.all` layout. |
-| `--tag STR` | FORMAT tag name (default `SBS96`). |
+| `-m, --matrix PREFIX` | Also write `PREFIX.SBS96.tsv` and `PREFIX.ID83.tsv`, channels x samples, in SigProfiler's row order and `MutationType` layout. |
+| `-l, --list FILE` | Also write one line per counted mutation (sample, chrom, pos, normalised ref/alt, type, channel), like SigProfiler's `seqInfo` output. |
+| `--sbs-tag STR`, `--id-tag STR` | FORMAT tag names (defaults `SBS96`, `ID83`). |
+
+The plugin holds one chromosome of the reference in memory at a time (about
+250 MB for human chr1).
 
 Standard plugin options (`-r`, `-R`, `-t`, `-T`, `-O`, `-o`, `--threads`, ...)
 work as for any bcftools plugin. Filter genotypes or records beforehand with
 `bcftools view` if you want to count only PASS calls; like SigProfiler, the
 plugin ignores FILTER and QUAL.
 
-## Classification rules (SBS96)
+## Classification rules
 
-These follow SigProfilerMatrixGenerator's source
+Every ALT allele goes through two steps.
+
+**1. Normalisation**, exactly as `bcftools norm -f ref.fa -m- -c w` would do
+it: split into biallelic records, then left-align and trim each one
+(`vcfnorm.c realign_left`). Records whose REF does not match the reference, or
+whose alleles contain characters other than ACGTN, are left untouched, as norm
+does with `-c w`.
+
+**2. SigProfiler's classification** of that normalised record
 (`convert_input_to_simple_files.convertVCF`,
-`MutationMatrixGenerator.catalogue_generator_single`):
+`MutationMatrixGenerator.catalogue_generator_single` and
+`catalogue_generator_INDEL_single`):
 
-1. Each ALT allele is trimmed against REF (common suffix, then common prefix),
-   giving the same representation as `bcftools norm -f ref.fa -m-`.
-2. A 1 bp change with REF and ALT in upper-case `ACGT` is an SBS. A 2 bp
-   change is two SBSs with `--split-mnv`, otherwise unlabelled. Longer
-   changes, indels, `*` and symbolic alleles are unlabelled.
-3. REF must equal the reference base at POS.
-4. The 5-mer POS-2..POS+2 must lie inside the chromosome and contain only
-   A/C/G/T (soft-masked bases are upper-cased). SigProfiler requires this even
-   though SBS96 only shows POS-1..POS+1, so a variant two bases from an `N` or
-   from a chromosome end is unlabelled.
-5. If REF is a purine (A/G), REF, ALT and context are reverse-complemented.
-   The label is `L[REF>ALT]R`, e.g. `A[C>T]G`; the matrix lists the 96
-   channels in SigProfiler's order.
+SBS96 (REF and ALT both 1 bp, or both 2 bp with `--split-mnv`):
+
+- REF and ALT must be upper-case `A/C/G/T` and differ. A 2 bp record is
+  dropped entirely if either base fails this.
+- REF must equal the reference base at POS.
+- The 5-mer POS-2..POS+2 must lie inside the chromosome and contain only
+  A/C/G/T, even though SBS96 only shows POS-1..POS+1. A variant two bases from
+  an `N` or from a chromosome end is unlabelled.
+- Purine REF (A/G): REF, ALT and context are reverse-complemented. The label
+  is `L[REF>ALT]R`, e.g. `A[C>T]G`.
+
+ID83 (everything else; alleles are upper-cased first):
+
+- Alleles containing anything but A/C/G/T are skipped; REF's first base must
+  equal the reference at POS.
+- ALT of 1 bp means a deletion of `REF[1:]`, REF of 1 bp an insertion of
+  `ALT[1:]`. SigProfiler does not check that the first bases agree, so
+  `AGG>T` is counted as a 2 bp deletion of `GG`. Anything else is "complex"
+  and gets no ID83 label.
+- Repeat copies of the indel unit are counted in the reference to the left of
+  POS and to the right of the indel. As in SigProfiler, a copy starting at the
+  first base of the chromosome is not counted, and an indel whose scan would
+  run past the chromosome end is skipped.
+- Deletions longer than 1 bp with no repeat copy are checked for
+  microhomology (longest match of the deleted sequence's prefix to the right,
+  or suffix to the left; ties go to the right) and labelled `M`.
+- Insertions with microhomology are reported as `R:0`, SigProfiler's
+  `limited_indel` behaviour, which is always on.
+- Labels follow SigProfiler: `1:Del:C:0`..`5:Ins:R:5`, `2:Del:M:1`..`5:Del:M:5`,
+  with lengths and counts capped at 5.
 
 ### Where this deliberately differs from running SigProfiler on the raw VCF
 
 SigProfiler reads one VCF per sample and ignores GT. "Matches SigProfiler"
 here means: equal to SigProfiler run on, for each sample, the ALT alleles that
-sample carries after `bcftools norm -f ref.fa -m-`. Differences from feeding
-it un-normalised records:
+sample carries after `bcftools norm -f ref.fa -m- -c w`. Differences from
+feeding it un-normalised records:
 
-- Multi-allelic records such as `C>T,G`: SigProfiler sends the whole record to
-  its indel path. Here each allele is classified separately.
-- Un-normalised 2 bp records with one unchanged base (e.g. `AC>AT`):
-  SigProfiler drops the record; here it is trimmed to the SBS `C>T`.
+- Multi-allelic records such as `C>T,G`: SigProfiler skips the whole record
+  (it is not a valid indel either). Here each allele is classified separately.
+- Un-normalised records (e.g. `AC>AT`, or an indel not left-aligned) are
+  classified in their normalised form, so their label does not depend on how
+  the caller happened to write them.
 - The same mutation reported by two records for one sample is counted once in
-  the matrix (both genotypes are still labelled). SigProfiler drops only
-  byte-identical consecutive lines.
+  the matrix and list (both genotypes are still labelled). SigProfiler drops
+  only identical consecutive input lines. Records are recognised as the same
+  mutation within 10 kb.
+- SigProfiler's "complex" indel count (outside ID83) is not reported.
 - SigProfiler drops chromosomes outside its genome build's manifest (e.g.
   alt contigs); here every sequence in the FASTA is used. Restrict with `-r`/`-t`.
 - Matrix columns follow the VCF sample order; SigProfiler sorts them by name.
@@ -101,10 +140,12 @@ it un-normalised records:
 
 `test/spmg/check.sh` generates random genomes and multi-sample VCFs full of
 edge cases (multi-allelic sites, MNVs, mismatches, `N` runs, IUPAC codes,
-soft-masking, chromosome ends, adjacent SNVs), runs the real, unmodified
+soft-masking, chromosome ends, adjacent SNVs, homopolymer and 2-6 bp repeat
+tracts, microhomology contexts, un-normalised, complex and lower-case indels),
+runs the real, unmodified
 SigProfilerMatrixGenerator on them (installing the random genome in its binary
-reference format, so no reference download is needed) and requires the
-matrices and per-mutation labels to be identical.
+reference format, so no reference download is needed) and requires the SBS96
+and ID83 matrices and the per-mutation lists to be identical.
 
 ```sh
 pip install SigProfilerMatrixGenerator

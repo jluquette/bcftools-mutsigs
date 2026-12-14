@@ -11,8 +11,8 @@ unmodified code.
 Usage: run_spmg.py REF.fa VCF_DIR OUT_DIR
 
 VCF_DIR holds one VCF per sample (SPMG's input convention). Writes
-OUT_DIR/SBS96.tsv (the SBS96 matrix) and OUT_DIR/SBS96.seqinfo.tsv
-(sample, chrom, pos, SBS96 label) for every SBS SPMG classified.
+OUT_DIR/SBS96.tsv and OUT_DIR/ID83.tsv (matrices) and OUT_DIR/seqinfo.tsv
+(sample, chrom, pos, type, channel) for every mutation SPMG classified.
 """
 import hashlib
 import os
@@ -71,18 +71,23 @@ def main():
     m96 = mats["96"]
     m96.index.name = "MutationType"
     m96.to_csv(os.path.join(out_dir, "SBS96.tsv"), sep="\t")
+    id83 = os.path.join(in_dir, "output", "ID", "test.ID83.all")
+    if os.path.exists(id83):
+        shutil.copy(id83, os.path.join(out_dir, "ID83.tsv"))
 
-    seq_dir = os.path.join(in_dir, "output", "vcf_files", "SNV")
     rows = []
-    if os.path.isdir(seq_dir):
+    for kind, sub, cut in (("SBS96", "SNV", lambda k: k[3:10]), ("ID83", "ID", lambda k: k[2:])):
+        seq_dir = os.path.join(in_dir, "output", "vcf_files", sub)
+        if not os.path.isdir(seq_dir):
+            continue
         for fn in sorted(os.listdir(seq_dir)):
             with open(os.path.join(seq_dir, fn)) as f:
                 for line in f:
-                    sample, chrom, pos, key, _strand = line.rstrip("\n").split("\t")
-                    # key is e.g. "N:AA[C>T]GA" (6144 context); SBS96 is its middle 7 chars
-                    rows.append((sample, chrom, int(pos), key[3:10]))
+                    fields = line.rstrip("\n").split("\t")
+                    # SNV key "N:AA[C>T]GA" (6144 context); ID key "N:1:Del:C:0"
+                    rows.append((fields[0], fields[1], int(fields[2]), kind, cut(fields[3])))
     rows.sort()
-    with open(os.path.join(out_dir, "SBS96.seqinfo.tsv"), "w") as out:
+    with open(os.path.join(out_dir, "seqinfo.tsv"), "w") as out:
         for r in rows:
             print(*r, sep="\t", file=out)
 

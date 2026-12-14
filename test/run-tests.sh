@@ -11,8 +11,9 @@ fail=0
 
 run() {   # name, plugin options...
     local name=$1; shift
-    $bcftools +mutsigs --no-version "$here/data/unit.vcf" -Ov -o "$out/$name.vcf" -- -f "$out/unit.fa" -m "$out/$name.SBS96.tsv" "$@" 2>/dev/null
-    for f in "$name.vcf" "$name.SBS96.tsv"; do
+    $bcftools +mutsigs --no-version "$here/data/unit.vcf" -Ov -o "$out/$name.vcf" -- -f "$out/unit.fa" -m "$out/$name" -l "$out/$name.list.tsv" "$@" 2>/dev/null
+    for f in "$name.vcf" "$name.SBS96.tsv" "$name.ID83.tsv" "$name.list.tsv"; do
+        [ -e "$out/$f" ] || [ -e "$here/expected/$f" ] || continue
         if [ "${UPDATE:-}" = 1 ]; then cp "$out/$f" "$here/expected/$f"; continue; fi
         if diff -u "$here/expected/$f" "$out/$f"; then echo "ok   $f"; else echo "FAIL $f"; fail=1; fi
     done
@@ -20,9 +21,10 @@ run() {   # name, plugin options...
 [ "${1:-}" = --update ] && UPDATE=1
 run unit
 run unit.split-mnv -s
-run unit.tag --tag SBS --split-mnv
+run unit.tag --sbs-tag SBS --id-tag ID --split-mnv
+run unit.sbs-only -t SBS96
 
 # the matrix has 96 rows plus a header
-[ "$(wc -l < "$out/unit.SBS96.tsv")" -eq 97 ] && echo "ok   matrix has 96 channels" || { echo "FAIL matrix row count"; fail=1; }
+[ "$(wc -l < "$out/unit.SBS96.tsv")" -eq 97 ] && [ "$(wc -l < "$out/unit.ID83.tsv")" -eq 84 ] && echo "ok   matrices have 96 and 83 channels" || { echo "FAIL matrix row count"; fail=1; }
 
 exit $fail

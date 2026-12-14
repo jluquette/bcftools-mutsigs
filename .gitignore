@@ -1,4 +1,4 @@
-bcftools-src/
+bcftools-src
 plugins/*.so
 test/out/
 *.fai

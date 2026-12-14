@@ -1,0 +1,15 @@
+#sample	chrom	pos	ref	alt	type	channel
+A	1	3	T	C	SBS96	A[T>C]T
+B	1	3	T	C	SBS96	A[T>C]T
+A	1	5	A	G	SBS96	G[T>C]A
+B	1	5	A	G	SBS96	G[T>C]A
+C	1	5	A	G	SBS96	G[T>C]A
+A	1	9	C	A	SBS96	G[C>A]C
+A	1	9	C	T	SBS96	G[C>T]C
+B	1	9	C	T	SBS96	G[C>T]C
+B	1	9	C	G	SBS96	G[C>G]C
+C	1	9	C	G	SBS96	G[C>G]C
+B	1	23	C	T	SBS96	G[C>T]A
+A	1	28	G	A	SBS96	T[C>T]G
+C	1	28	G	A	SBS96	T[C>T]G
+A	chrX	6	C	T	SBS96	A[C>T]G
