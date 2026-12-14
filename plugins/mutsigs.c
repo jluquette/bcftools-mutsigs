@@ -125,6 +125,7 @@ args_t;
 static args_t args;
 static void load_transcripts(const char *fname);
 static void load_tsb_bed(const char *fname);
+static void load_gtf(const char *fname, const char *biotypes);
 static void add_sbs(allele_t *al, int ch, char bias, hts_pos_t pos);
 static char sbs96_labels[SBS96_N][8];
 static char id83_labels[ID83_N][12];
@@ -165,6 +166,9 @@ static const char *usage_text =
     "                            e.g. .../references/chromosomes/tsb/GRCh38 (matches SigProfiler exactly)\n"
     "       --transcripts FILE   Transcriptional strand from a transcript table in SigProfiler's format:\n"
     "                            gene ID, transcript ID, chrom, strand (1/-1), start, end (1-based)\n"
+    "       --gtf FILE           Transcriptional strand from a GTF (plain or gzipped), e.g. Ensembl's\n"
+    "                            Homo_sapiens.GRCh38.*.gtf.gz; uses its \"transcript\" lines\n"
+    "       --gtf-biotypes LIST  Transcript biotypes to use from --gtf, or \"all\" [protein_coding]\n"
     "       --sbs-tag STR        Tag for SBS96 [SBS96]\n"
     "       --id-tag STR         Tag for ID83 [ID83]\n"
     "       --sbs384-tag STR     Tag for SBS384 [SBS384]\n"
@@ -314,10 +318,13 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
         {"tsb-dir",1,0,5},
         {"transcripts",1,0,6},
         {"tsb-bed",1,0,7},
+        {"gtf",1,0,8},
+        {"gtf-biotypes",1,0,9},
         {"help",0,0,'h'},
         {0,0,0,0}
     };
     int c, i;
+    const char *gtf_fname = NULL, *gtf_biotypes = "protein_coding";
     while ((c = getopt_long(argc, argv, "f:t:m:l:sIh?",loptions,NULL)) >= 0)
     {
         switch (c)
@@ -335,21 +342,24 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
             case  5 : args.tsb_dir = optarg; break;
             case  6 : args.transcripts_fname = optarg; break;
             case  7 : args.tsb_bed_fname = optarg; break;
+            case  8 : gtf_fname = optarg; break;
+            case  9 : gtf_biotypes = optarg; break;
             case 'h':
             case '?':
             default: error("%s", usage_text); break;
         }
     }
     if ( !args.fasta_fname ) error("%sError: the --fasta-ref option is required\n\n", usage_text);
-    int have_tsb = (args.tsb_dir!=NULL) + (args.transcripts_fname!=NULL) + (args.tsb_bed_fname!=NULL);
-    if ( have_tsb > 1 ) error("Error: give only one of --tsb-bed, --tsb-dir and --transcripts\n");
+    int have_tsb = (args.tsb_dir!=NULL) + (args.transcripts_fname!=NULL) + (args.tsb_bed_fname!=NULL) + (gtf_fname!=NULL);
+    if ( have_tsb > 1 ) error("Error: give only one of --gtf, --transcripts, --tsb-bed and --tsb-dir\n");
     for (i=T_SBS384; i<=T_ID415; i++)
     {
         if ( args.enabled[i]==-1 ) args.enabled[i] = have_tsb;
-        else if ( args.enabled[i] && !have_tsb ) error("Error: %s needs --tsb-bed, --tsb-dir or --transcripts\n", type_names[i]);
+        else if ( args.enabled[i] && !have_tsb ) error("Error: %s needs --gtf, --transcripts, --tsb-bed or --tsb-dir\n", type_names[i]);
     }
     if ( args.transcripts_fname ) load_transcripts(args.transcripts_fname);
     if ( args.tsb_bed_fname ) load_tsb_bed(args.tsb_bed_fname);
+    if ( gtf_fname ) load_gtf(gtf_fname, gtf_biotypes);
     args.fai = fai_load(args.fasta_fname);
     if ( !args.fai ) error("Error: could not load the reference %s\n", args.fasta_fname);
 
@@ -499,6 +509,89 @@ static void load_tsb_bed(const char *fname)
     hts_close(fp);
 }
 
+static void push_transcript(const char *chr, hts_pos_t beg, hts_pos_t end, int plus, kstring_t *name)
+{
+    if ( args.ntr == args.mtr )
+    {
+        args.mtr = args.mtr ? 2*args.mtr : 1024;
+        args.tr = realloc(args.tr, sizeof(*args.tr)*args.mtr);
+    }
+    args.tr[args.ntr].chr = strdup(spmg_chrom_name(chr, name));
+    args.tr[args.ntr].beg = beg;
+    args.tr[args.ntr].end = end;
+    args.tr[args.ntr].plus = plus;
+    args.ntr++;
+}
+
+// Value of a GTF attribute (key "value"; ...), or NULL. Writes into str.
+static const char *gtf_attr(const char *attrs, const char *key, kstring_t *str)
+{
+    size_t klen = strlen(key);
+    const char *p = attrs;
+    while ( *p )
+    {
+        while ( *p==' ' || *p==';' ) p++;
+        if ( !strncmp(p, key, klen) && p[klen]==' ' )
+        {
+            p += klen + 1;
+            if ( *p=='"' ) p++;
+            const char *e = p;
+            while ( *e && *e!='"' && *e!=';' ) e++;
+            str->l = 0;
+            kputsn(p, e-p, str);
+            return str->s;
+        }
+        while ( *p && *p!=';' ) p++;
+    }
+    return NULL;
+}
+
+// A GTF (Ensembl, GENCODE, RefSeq): each "transcript" line whose biotype
+// (transcript_biotype, or GENCODE's transcript_type) is in the list is used
+// like one row of SigProfiler's transcript table. GTF is 1-based inclusive.
+static void load_gtf(const char *fname, const char *biotypes)
+{
+    htsFile *fp = hts_open(fname, "r");
+    if ( !fp ) error("Error: could not read %s\n", fname);
+    int all = !strcmp(biotypes, "all"), nline = 0, ntrans = 0;
+    kstring_t line = {0,0,0}, name = {0,0,0}, val = {0,0,0}, list = {0,0,0};
+    ksprintf(&list, ",%s,", biotypes);
+    while ( hts_getline(fp, KS_SEP_LINE, &line) > 0 )
+    {
+        nline++;
+        if ( !line.l || line.s[0]=='#' ) continue;
+        char *f[9], *p = line.s;
+        int nf = 0;
+        while ( nf<9 && p )
+        {
+            f[nf++] = p;
+            p = strchr(p, '\t');
+            if ( p && nf<9 ) *p++ = 0;
+        }
+        if ( nf < 9 ) error("Error: %s line %d is not GTF: fewer than nine tab-separated columns\n", fname, nline);
+        if ( strcmp(f[2], "transcript") ) continue;
+        ntrans++;
+        char *e1, *e2;
+        long beg = strtol(f[3], &e1, 10), end = strtol(f[4], &e2, 10);
+        if ( *e1 || *e2 || beg < 1 || end < beg ) error("Error: %s line %d has invalid coordinates\n", fname, nline);
+        if ( strcmp(f[6],"+") && strcmp(f[6],"-") ) error("Error: %s line %d: strand must be + or -\n", fname, nline);
+        if ( !all )
+        {
+            const char *bt = gtf_attr(f[8], "transcript_biotype", &val);
+            if ( !bt ) bt = gtf_attr(f[8], "transcript_type", &val);
+            if ( !bt ) continue;
+            name.l = 0;
+            ksprintf(&name, ",%s,", bt);
+            if ( !strstr(list.s, name.s) ) continue;
+        }
+        push_transcript(f[0], beg-1, end, f[6][0]=='+', &name);
+    }
+    if ( !ntrans ) error("Error: %s has no \"transcript\" lines\n", fname);
+    if ( !args.ntr ) error("Error: no transcript in %s has biotype %s (transcript_biotype or transcript_type); see --gtf-biotypes\n", fname, biotypes);
+    free(line.s); free(name.s); free(val.s); free(list.s);
+    hts_close(fp);
+}
+
 // Fill args.chr_tsb with T/U/B/N for the current chromosome
 static void load_tsb(const char *chr)
 {
@@ -519,7 +612,7 @@ static void load_tsb(const char *chr)
             for (i=args.tr[j].beg; i<end; i++) args.chr_tsb[i] = args.tr[j].plus;
         }
     }
-    else if ( args.transcripts_fname )
+    else if ( args.transcripts_fname || args.ntr )
     {
         // save_tsb_192: + strand only is U, - strand only is T, both is B
         int32_t *plus = (int32_t*) calloc(len+1, sizeof(int32_t));
@@ -605,7 +698,7 @@ static int load_chrom(bcf1_t *rec)
         args.chr_norm[i] = ms_iupac2first((unsigned char)args.chr_norm[i]);
     }
     args.chr_spmg[len] = 0;
-    if ( args.tsb_dir || args.transcripts_fname || args.tsb_bed_fname ) load_tsb(chr);
+    if ( args.tsb_dir || args.transcripts_fname || args.tsb_bed_fname || args.ntr ) load_tsb(chr);
     return 1;
 }
 

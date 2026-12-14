@@ -15,7 +15,13 @@ for seed in "$@"; do
     seed_ok=1
     # strand from the transcript table, SigProfiler's binary files, and a BED made from them
     python3 "$here/../../scripts/tsb-bed-from-spmg.py" "$d/tsb" | gzip > "$d/tsb.bed.gz"
-    for src in "--transcripts $d/t.transcripts.txt" "--tsb-dir $d/tsb" "--tsb-bed $d/tsb.bed.gz"; do
+    # ... and the same transcripts as a GTF, with non-coding decoys --gtf must skip
+    awk -F'\t' -v OFS='\t' 'NR>1 { s = $4==1 ? "+" : "-"; o = $4==1 ? "-" : "+"
+        print $3, "t", "gene", $5, $6, ".", s, ".", "gene_id \"" $1 "\";"
+        print $3, "t", "transcript", $5, $6, ".", s, ".", "gene_id \"" $1 "\"; transcript_id \"" $2 "\"; transcript_biotype \"protein_coding\";"
+        print $3, "t", "transcript", $5, $6, ".", o, ".", "gene_id \"" $1 "\"; transcript_id \"" $2 "x\"; transcript_biotype \"lncRNA\";" }' \
+        "$d/t.transcripts.txt" | gzip > "$d/t.gtf.gz"
+    for src in "--gtf $d/t.gtf.gz" "--transcripts $d/t.transcripts.txt" "--tsb-dir $d/tsb" "--tsb-bed $d/tsb.bed.gz"; do
         $bcftools +mutsigs "$d/split.bcf" -Ov -o "$d/annot.vcf" -- -f "$d/t.fa" -s -m "$d/ours" -l "$d/ours.list.tsv" $src 2>/dev/null
         echo "== seed $seed, ${src%% *}"
         python3 "$here/compare.py" "$d/ours" "$d/spmg" || seed_ok=0

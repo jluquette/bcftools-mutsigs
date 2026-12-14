@@ -71,6 +71,19 @@ for f in "$here"/data/bad.*.vcf; do
     fi
 done
 
+# --gtf (plain and gzipped, protein_coding only by default) gives the same
+# result as the equivalent SigProfiler transcript table
+gtf_ok=1
+gzip -c "$here/data/unit.gtf" > "$out/unit.gtf.gz"
+for g in "$here/data/unit.gtf" "$out/unit.gtf.gz"; do
+    $bcftools +mutsigs --no-version "$here/data/unit.vcf" -Ov -o "$out/gtf.vcf" -- -f "$out/unit.fa" -s --gtf "$g" -m "$out/gtf" 2>/dev/null || gtf_ok=0
+    cmp -s "$out/gtf.vcf" "$here/expected/unit.strand.vcf" || gtf_ok=0
+    for f in SBS384.tsv ID415.tsv; do cmp -s "$out/gtf.$f" "$here/expected/unit.strand.$f" || gtf_ok=0; done
+done
+$bcftools +mutsigs --no-version "$here/data/unit.vcf" -Ov -o "$out/gtf-all.vcf" -- -f "$out/unit.fa" -s --gtf "$here/data/unit.gtf" --gtf-biotypes all 2>/dev/null || gtf_ok=0
+cmp -s "$out/gtf-all.vcf" "$here/expected/unit.strand.vcf" && gtf_ok=0   # the lncRNA and pseudogene now count
+if [ $gtf_ok = 1 ]; then echo "ok   --gtf matches --transcripts"; else echo "FAIL --gtf"; fail=1; fi
+
 # the matrix has 96 rows plus a header
 [ "$(wc -l < "$out/unit.SBS96.tsv")" -eq 97 ] && [ "$(wc -l < "$out/unit.ID83.tsv")" -eq 84 ] && echo "ok   matrices have 96 and 83 channels" || { echo "FAIL matrix row count"; fail=1; }
 

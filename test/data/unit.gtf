@@ -1,0 +1,8 @@
+#!genome-build unit
+1	test	gene	2	12	.	+	.	gene_id "G1"; gene_biotype "protein_coding";
+1	test	transcript	2	12	.	+	.	gene_id "G1"; transcript_id "T1"; gene_biotype "protein_coding"; transcript_biotype "protein_coding";
+1	test	exon	2	5	.	+	.	gene_id "G1"; transcript_id "T1"; exon_number "1";
+1	test	transcript	14	30	.	+	.	gene_id "G1"; transcript_id "T1b"; gene_biotype "protein_coding"; transcript_biotype "lncRNA";
+1	test	transcript	8	25	.	-	.	gene_id "G2"; transcript_id "T2"; gene_type "protein_coding"; transcript_type "protein_coding";
+chrX	test	transcript	1	16	.	-	.	gene_id "G3"; transcript_id "T3"; transcript_biotype "protein_coding";
+chrX	test	transcript	1	16	.	+	.	gene_id "G4"; transcript_id "T4"; transcript_biotype "processed_pseudogene";

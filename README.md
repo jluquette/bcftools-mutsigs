@@ -69,6 +69,8 @@ Records `bcftools norm` itself leaves alone (REF not matching the reference,
 | `-m, --matrix PREFIX` | Also write `PREFIX.SBS96.tsv` and `PREFIX.ID83.tsv`, channels x samples, in SigProfiler's row order and `MutationType` layout. |
 | `-l, --list FILE` | Also write one line per counted mutation (sample, chrom, pos, ref, alt, type, channel), like SigProfiler's `seqInfo` output. |
 | `-I, --info` | Write the channels to INFO instead of FORMAT. Every record must have exactly one ALT allele; the plugin stops with an error at the first multi-allelic record. |
+| `--gtf FILE` | Strand source: a GTF (plain or gzipped), e.g. Ensembl's or GENCODE's. |
+| `--gtf-biotypes LIST` | Transcript biotypes to use from `--gtf`, or `all` (default `protein_coding`). |
 | `--transcripts FILE` | Strand source: a SigProfiler-style transcript table (gene, transcript, chrom, strand 1/-1, start, end; 1-based). |
 | `--tsb-bed FILE` | Strand source: BED of chrom, start, end, state (`T`/`U`/`B`/`N`), plain or gzipped. |
 | `--tsb-dir DIR` | Strand source: SigProfiler's installed binary chromosomes (`.../references/chromosomes/tsb/GRCh38`). |
@@ -105,22 +107,34 @@ Give one strand source to add `SBS384` (e.g. `U:A[C>T]G`, written `U_A[C>T]G` in
 and `ID415` (e.g. `T:1:Del:C:0`, written `T_1_Del_C_0` in the VCF) with
 SigProfiler's T/U/B/N (and Q for ID415) prefixes.
 
-To match SigProfiler exactly for GRCh37/GRCh38, use the strand data its
-installed reference actually uses. SigProfiler's shipped transcript files do
-not reproduce its own installed binaries (segments are off by one base), so
-convert the installed binaries once into a small BED (about 285 KB gzipped
-for GRCh38):
+Strand states follow SigProfiler's `save_tsb_192`: a base covered only by
+plus-strand transcripts is `U`, only by minus-strand transcripts `T`, by both
+`B`, by none `N`. The transcripts can come from:
 
-```sh
-python scripts/tsb-bed-from-spmg.py \
-  .../SigProfilerMatrixGenerator/references/chromosomes/tsb/GRCh38 \
-  | bgzip > GRCh38.tsb.bed.gz
-bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa --tsb-bed GRCh38.tsb.bed.gz
-```
+- **A GTF**, used as is (plain or gzipped). Its `transcript` lines are read,
+  keeping those whose `transcript_biotype` (Ensembl) or `transcript_type`
+  (GENCODE) is `protein_coding`, which is what SigProfiler's own transcript
+  lists contain. Change this with `--gtf-biotypes` (comma-separated, or `all`).
 
-`--tsb-dir` reads those binaries directly, and `--transcripts` builds the
-strand states from any transcript table (for other genomes), with the same
-rule as SigProfiler's `save_tsb_192`.
+  ```sh
+  bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa --gtf Homo_sapiens.GRCh37.87.chr.gtf.gz
+  ```
+
+  SigProfiler built its corrected GRCh37 reference from exactly this Ensembl
+  file, minus 54 protein-coding transcripts that its older BioMart export
+  lacked, so a few positions can differ. Use `--transcripts` with
+  SigProfiler's own lists to match it exactly.
+- **SigProfiler's transcript lists** (`--transcripts`), which ship inside the
+  pip package at
+  `SigProfilerMatrixGenerator/references/chromosomes/transcripts/<genome>/*_transcripts.txt`
+  (concatenate the per-chromosome files). Since SigProfilerMatrixGenerator
+  1.4.0 the default GRCh37 and GRCh38 strand references are built from these
+  lists with the same rule.
+- **SigProfiler's installed binary reference** (`--tsb-dir
+  .../references/chromosomes/tsb/GRCh38`), for an exact match to whatever is
+  installed, including the `*_Legacy` references. `scripts/tsb-bed-from-spmg.py`
+  converts such a directory into a small strand BED (about 285 KB gzipped for
+  GRCh38) for `--tsb-bed`.
 
 ## Classification rules
 
