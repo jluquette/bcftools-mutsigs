@@ -67,7 +67,7 @@ Records `bcftools norm` itself leaves alone (REF not matching the reference,
 | `-t, --types LIST` | Channel sets to annotate, `SBS96`, `ID83` or both (default both). |
 | `-s, --split-mnv` | Split 2 bp substitutions into two SBSs, as SigProfilerMatrixGenerator does. Off by default. |
 | `-m, --matrix PREFIX` | Also write `PREFIX.SBS96.tsv` and `PREFIX.ID83.tsv`, channels x samples, in SigProfiler's row order and `MutationType` layout. |
-| `-l, --list FILE` | Also write one line per counted mutation (sample, chrom, pos, normalised ref/alt, type, channel), like SigProfiler's `seqInfo` output. |
+| `-l, --list FILE` | Also write one line per counted mutation (sample, chrom, pos, ref, alt, type, channel), like SigProfiler's `seqInfo` output. |
 | `--sbs-tag STR`, `--id-tag STR` | FORMAT tag names (defaults `SBS96`, `ID83`). |
 
 The plugin holds one chromosome of the reference in memory at a time (about
