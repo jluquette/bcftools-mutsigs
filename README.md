@@ -49,8 +49,17 @@ Alternatively, copy `plugins/mutsigs.c` into `bcftools-X.Y/plugins/` and run
 ## Usage
 
 ```sh
-bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa [-s] [-m counts] [-l mutations.tsv]
+bcftools norm -f ref.fa -m- in.bcf -Ou \
+  | bcftools +mutsigs -Ob -o out.bcf -- -f ref.fa [-s] [-m counts] [-l mutations.tsv]
 ```
+
+The input must be normalised with `bcftools norm -f ref.fa -m-` (left-aligned
+and trimmed against REF). The plugin checks every ALT allele and stops with an
+error naming the first one that is not. Multi-allelic records are accepted
+when each ALT allele, paired with REF, is already in normalised form (e.g.
+`C>T,CA`); otherwise split them with `-m-`, which keeps per-sample genotypes.
+Records `bcftools norm` itself leaves alone (REF not matching the reference,
+`*`, symbolic alleles) are not checked.
 
 | Option | Meaning |
 | --- | --- |
@@ -71,16 +80,8 @@ plugin ignores FILTER and QUAL.
 
 ## Classification rules
 
-Every ALT allele goes through two steps.
-
-**1. Normalisation**, exactly as `bcftools norm -f ref.fa -m- -c w` would do
-it: split into biallelic records, then left-align and trim each one
-(`vcfnorm.c realign_left`). Records whose REF does not match the reference, or
-whose alleles contain characters other than ACGTN, are left untouched, as norm
-does with `-c w`.
-
-**2. SigProfiler's classification** of that normalised record
-(`convert_input_to_simple_files.convertVCF`,
+Each ALT allele, paired with REF, is classified as SigProfiler classifies that
+REF/ALT pair (`convert_input_to_simple_files.convertVCF`,
 `MutationMatrixGenerator.catalogue_generator_single` and
 `catalogue_generator_INDEL_single`):
 
@@ -119,14 +120,11 @@ ID83 (everything else; alleles are upper-cased first):
 
 SigProfiler reads one VCF per sample and ignores GT. "Matches SigProfiler"
 here means: equal to SigProfiler run on, for each sample, the ALT alleles that
-sample carries after `bcftools norm -f ref.fa -m- -c w`. Differences from
-feeding it un-normalised records:
+sample carries after `bcftools norm -f ref.fa -m-`. Differences from feeding
+it the same records:
 
 - Multi-allelic records such as `C>T,G`: SigProfiler skips the whole record
   (it is not a valid indel either). Here each allele is classified separately.
-- Un-normalised records (e.g. `AC>AT`, or an indel not left-aligned) are
-  classified in their normalised form, so their label does not depend on how
-  the caller happened to write them.
 - The same mutation reported by two records for one sample is counted once in
   the matrix and list (both genotypes are still labelled). SigProfiler drops
   only identical consecutive input lines. Records are recognised as the same

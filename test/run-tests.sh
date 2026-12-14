@@ -24,6 +24,17 @@ run unit.split-mnv -s
 run unit.tag --sbs-tag SBS --id-tag ID --split-mnv
 run unit.sbs-only -t SBS96
 
+# un-normalised input must be rejected, pointing to bcftools norm
+for f in "$here"/data/bad.*.vcf; do
+    if msg=$($bcftools +mutsigs "$f" -Ov -o /dev/null -- -f "$out/unit.fa" 2>&1); then
+        echo "FAIL $(basename "$f") was accepted"; fail=1
+    elif echo "$msg" | grep -q "bcftools norm"; then
+        echo "ok   $(basename "$f") rejected"
+    else
+        echo "FAIL $(basename "$f"): $msg"; fail=1
+    fi
+done
+
 # the matrix has 96 rows plus a header
 [ "$(wc -l < "$out/unit.SBS96.tsv")" -eq 97 ] && [ "$(wc -l < "$out/unit.ID83.tsv")" -eq 84 ] && echo "ok   matrices have 96 and 83 channels" || { echo "FAIL matrix row count"; fail=1; }
 

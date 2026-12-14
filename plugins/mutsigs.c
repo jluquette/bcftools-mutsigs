@@ -23,17 +23,15 @@
 */
 
 /*
-    Each ALT allele is processed in two steps.
+    Input must be normalised with `bcftools norm -f ref.fa -m-`; every ALT
+    allele is checked and the plugin exits with an error otherwise.
+    Multi-allelic records are accepted when each ALT allele, paired with REF,
+    is already in normalised form.
 
-    1. Normalisation, reproducing `bcftools norm -f ref.fa -m- -c w`: the
-       record is split into biallelic records, then each is left-aligned and
-       trimmed (vcfnorm.c realign_left). Records whose REF does not match the
-       reference, or whose alleles hold non-ACGTN characters, are left as is.
-
-    2. Classification, reproducing SigProfilerMatrixGenerator on that
-       normalised record (convert_input_to_simple_files.convertVCF,
-       MutationMatrixGenerator.catalogue_generator_single and
-       catalogue_generator_INDEL_single), including its edge cases. See README.
+    Each ALT allele is classified the way SigProfilerMatrixGenerator classifies
+    that REF/ALT pair (convert_input_to_simple_files.convertVCF,
+    MutationMatrixGenerator.catalogue_generator_single and
+    catalogue_generator_INDEL_single), including its edge cases. See README.
 */
 
 #include <stdio.h>
@@ -70,13 +68,13 @@ typedef struct
 {
     int nlab;
     lab_t lab[MAX_LAB];
-    hts_pos_t npos;         // normalised position (0-based)
-    kstring_t nref, nalt;   // normalised alleles
+    hts_pos_t npos;         // position (0-based)
+    kstring_t nref, nalt;   // REF and this ALT
     int dedup;              // index into args.seen, -1 if none
 }
 allele_t;
 
-// A normalised mutation already counted, so the same mutation reported by two
+// A mutation already counted, so the same mutation reported by two
 // records is counted once per sample.
 typedef struct
 {
@@ -97,8 +95,8 @@ typedef struct
     int nsmpl;
     FILE *list_fp;
 
-    // current chromosome, both as bcftools norm sees it (IUPAC -> first
-    // base, case kept) and as SigProfiler sees it (upper case, non-ACGT -> N)
+    // current chromosome, both as bcftools norm compares REF to it (IUPAC ->
+    // first base) and as SigProfiler sees it (upper case, non-ACGT -> N)
     int chr_rid;
     char *chr_norm, *chr_spmg;
     hts_pos_t chr_len;
@@ -131,6 +129,7 @@ static const char *usage_text =
     "       channels. Each sample gets one label per distinct ALT allele carried in\n"
     "       its GT, so multi-allelic sites are classified per allele. Genotypes that\n"
     "       carry nothing classifiable are set to missing.\n"
+    "       The input must be normalised: bcftools norm -f ref.fa -m-\n"
     "\n"
     "Usage: bcftools +mutsigs [General Options] -- [Plugin Options]\n"
     "Options:\n"
@@ -146,7 +145,7 @@ static const char *usage_text =
     "       --id-tag STR         FORMAT tag for ID83 [ID83]\n"
     "\n"
     "Example:\n"
-    "   bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa -s -m counts\n"
+    "   bcftools norm -f ref.fa -m- in.bcf -Ou | bcftools +mutsigs -Ob -o out.bcf -- -f ref.fa -s -m counts\n"
     "\n";
 
 const char *usage(void)
@@ -375,7 +374,7 @@ static int spmg_cmp(hts_pos_t beg, const char *seq, int len)
     return eq;
 }
 
-/* -------- step 1: bcftools norm -f -m- -c w -------- */
+/* -------- normalisation check -------- */
 
 static int is_acgtn_ci(const char *s)
 {
@@ -386,96 +385,27 @@ static int is_acgtn_ci(const char *s)
     }
     return 1;
 }
+static inline int eq_ci(char a, char b) { return toupper((unsigned char)a)==toupper((unsigned char)b); }
 
-// vcfnorm.c realign_left_shift for two alleles, one of which became empty
-static hts_pos_t realign_left_shift(kstring_t *als, hts_pos_t pos)
-{
-    hts_pos_t shift = 0;
-    int i;
-    while ( pos - shift > 1 )
-    {
-        int base = toupper((unsigned char)args.chr_norm[pos - shift - 1]);
-        for (i=0; i<2; i++)
-        {
-            hts_pos_t n = als[i].l;
-            if ( n && toupper((unsigned char)als[i].s[n - 1 - shift % n]) != base ) break;
-        }
-        if ( i!=2 ) break;
-        shift++;
-    }
-    hts_pos_t new_pos = pos - shift - 1;
-    for (i=0; i<2; i++)
-    {
-        hts_pos_t n = als[i].l;
-        hts_pos_t k = shift < n ? shift : n;
-        ks_resize(&als[i], n + 2);
-        if ( n > k ) memmove(als[i].s + k + 1, als[i].s, n - k);
-        memcpy(als[i].s, args.chr_norm + new_pos, k + 1);
-        als[i].l = n + 1;
-        als[i].s[als[i].l] = 0;
-    }
-    return new_pos;
-}
-
-// vcfnorm.c realign_left for two alleles
-static hts_pos_t realign_left(kstring_t *als, hts_pos_t pos)
-{
-    hts_pos_t new_pos = pos;
-    while (1)
-    {
-        if ( toupper((unsigned char)als[0].s[als[0].l-1]) != toupper((unsigned char)als[1].s[als[1].l-1]) ) break;
-        size_t min_len = als[0].l < als[1].l ? als[0].l : als[1].l;
-        if ( min_len<=1 && new_pos==0 ) break;
-        als[0].l--; als[1].l--;
-        als[0].s[als[0].l] = 0; als[1].s[als[1].l] = 0;
-        if ( !als[0].l || !als[1].l ) return realign_left_shift(als, new_pos);
-    }
-    size_t ntrim = 0;
-    while (1)
-    {
-        if ( toupper((unsigned char)als[0].s[ntrim]) != toupper((unsigned char)als[1].s[ntrim]) ) break;
-        size_t min_len = als[0].l - ntrim < als[1].l - ntrim ? als[0].l - ntrim : als[1].l - ntrim;
-        if ( min_len<=1 ) break;
-        ntrim++;
-    }
-    if ( ntrim )
-    {
-        int i;
-        for (i=0; i<2; i++)
-        {
-            memmove(als[i].s, als[i].s+ntrim, als[i].l-ntrim);
-            als[i].l -= ntrim;
-            als[i].s[als[i].l] = 0;
-        }
-        new_pos += ntrim;
-    }
-    return new_pos;
-}
-
-static void normalize(bcf1_t *rec, int ial, allele_t *al)
+// Errors out unless REF/ALT is exactly what `bcftools norm -f ref.fa -m-` would
+// output for this allele. Records norm leaves alone (REF not matching the
+// reference, non-ACGTN alleles, `*`, symbolic alleles) are accepted as they are.
+static void check_normalized(bcf1_t *rec, int ial)
 {
     const char *ref = rec->d.allele[0], *alt = rec->d.allele[ial];
-    kstring_t als[2] = { al->nref, al->nalt };
-    als[0].l = als[1].l = 0;
-    kputs(ref, &als[0]);
-    kputs(alt, &als[1]);
-    hts_pos_t pos = rec->pos;
+    if ( !is_acgtn_ci(ref) || !is_acgtn_ci(alt) || !strcasecmp(ref,alt) ) return;
+    size_t i, rlen = strlen(ref), alen = strlen(alt);
+    if ( rec->pos + (hts_pos_t)rlen > args.chr_len ) return;
+    for (i=0; i<rlen; i++)
+        if ( !eq_ci(ref[i], args.chr_norm[rec->pos+i]) ) return;    // REF mismatch: norm -c w keeps it as is
 
-    int realign = 1;
-    size_t i, rlen = strlen(ref);
-    if ( !is_acgtn_ci(ref) ) realign = 0;
-    else if ( pos + (hts_pos_t)rlen > args.chr_len ) realign = 0;
-    else
-    {
-        for (i=0; i<rlen; i++)
-            if ( toupper((unsigned char)ref[i]) != toupper((unsigned char)args.chr_norm[pos+i]) ) { realign = 0; break; }
-    }
-    if ( realign && (alt[0]=='*' || alt[0]=='<' || !is_acgtn_ci(alt)) ) realign = 0;
-    if ( realign && !strcasecmp(ref,alt) ) realign = 0;
-    if ( realign ) pos = realign_left(als, pos);
-
-    al->nref = als[0]; al->nalt = als[1];
-    al->npos = pos;
+    size_t min_len = rlen < alen ? rlen : alen;
+    int trailing = eq_ci(ref[rlen-1], alt[alen-1]) && !(min_len<=1 && rec->pos==0);   // also catches indels that can move left
+    int leading  = eq_ci(ref[0], alt[0]) && min_len>1;
+    if ( trailing || leading )
+        error("Error: %s:%"PRIhts_pos" %s>%s is not normalized (left-aligned and trimmed against REF).\n"
+              "       Run `bcftools norm -f %s -m- in.vcf.gz` first and annotate its output.\n",
+              bcf_seqname(args.hdr_in,rec), rec->pos+1, ref, alt, args.fasta_fname);
 }
 
 /* -------- step 2: SigProfilerMatrixGenerator -------- */
@@ -619,7 +549,11 @@ static void classify_allele(bcf1_t *rec, int ial, allele_t *al)
 {
     al->nlab = 0;
     al->dedup = -1;
-    normalize(rec, ial, al);
+    check_normalized(rec, ial);
+    al->npos = rec->pos;
+    al->nref.l = al->nalt.l = 0;
+    kputs(rec->d.allele[0], &al->nref);
+    kputs(rec->d.allele[ial], &al->nalt);
     const char *r = al->nref.s, *a = al->nalt.s;
     int i, rlen = al->nref.l, alen = al->nalt.l;
     hts_pos_t start = al->npos + 1;
