@@ -24,6 +24,18 @@ run unit.split-mnv -s
 run unit.tag --sbs-tag SBS --id-tag ID --split-mnv
 run unit.sbs-only -t SBS96
 
+# bcftools norm output piped straight into the plugin gives the same result
+$bcftools norm -f "$out/unit.fa" -m- -c w "$here/data/unit.vcf" -Ou 2>/dev/null \
+    | $bcftools +mutsigs --no-version -Ov -o "$out/pipe.vcf" -- -f "$out/unit.fa" -m "$out/pipe" 2>/dev/null
+$bcftools norm -f "$out/unit.fa" -m- -c w "$here/data/unit.vcf" -Ob -o "$out/split.bcf" 2>/dev/null
+$bcftools +mutsigs --no-version "$out/split.bcf" -Ov -o "$out/file.vcf" -- -f "$out/unit.fa" -m "$out/file" 2>/dev/null
+if cmp -s "$out/pipe.vcf" "$out/file.vcf" && cmp -s "$out/pipe.ID83.tsv" "$out/file.ID83.tsv" && cmp -s "$out/pipe.SBS96.tsv" "$out/file.SBS96.tsv" \
+    && cmp -s "$out/pipe.SBS96.tsv" "$here/expected/unit.SBS96.tsv" && cmp -s "$out/pipe.ID83.tsv" "$here/expected/unit.ID83.tsv"; then
+    echo "ok   bcftools norm | bcftools +mutsigs"
+else
+    echo "FAIL bcftools norm | bcftools +mutsigs"; fail=1
+fi
+
 # un-normalised input must be rejected, pointing to bcftools norm
 for f in "$here"/data/bad.*.vcf; do
     if msg=$($bcftools +mutsigs "$f" -Ov -o /dev/null -- -f "$out/unit.fa" 2>&1); then
