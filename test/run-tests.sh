@@ -13,7 +13,7 @@ fail=0
 run() {   # name, plugin options...
     local name=$1; shift
     $bcftools +mutsigs --no-version "$here/data/unit.vcf" -Ov -o "$out/$name.vcf" -- -f "$out/unit.fa" -m "$out/$name" -l "$out/$name.list.tsv" "$@" 2>/dev/null
-    for f in "$name.vcf" "$name.SBS96.tsv" "$name.ID83.tsv" "$name.list.tsv"; do
+    for f in "$name.vcf" "$name.SBS96.tsv" "$name.ID83.tsv" "$name.SBS384.tsv" "$name.ID415.tsv" "$name.list.tsv"; do
         [ -e "$out/$f" ] || [ -e "$here/expected/$f" ] || continue
         if [ "${UPDATE:-}" = 1 ]; then cp "$out/$f" "$here/expected/$f"; continue; fi
         if diff -u "$here/expected/$f" "$out/$f"; then echo "ok   $f"; else echo "FAIL $f"; fail=1; fi
@@ -24,6 +24,7 @@ run unit
 run unit.split-mnv -s
 run unit.tag --sbs-tag SBS --id-tag ID --split-mnv
 run unit.sbs-only -t SBS96
+run unit.strand -s --transcripts "$here/data/unit.transcripts.txt"
 
 # bcftools norm output piped straight into the plugin gives the same result
 # as annotating a saved norm output (contig 2 is not in the FASTA, so norm

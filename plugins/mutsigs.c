@@ -45,20 +45,24 @@
 #include <htslib/vcf.h>
 #include <htslib/faidx.h>
 #include <htslib/kstring.h>
+#include <htslib/kseq.h>
 #include "bcftools.h"
 
 #define SBS96_N 96
 #define ID83_N  83
-#define MAX_LAB 2           // at most two channels per ALT allele (split MNV)
+#define SBS384_N (4*SBS96_N)
+#define ID415_N  (5*ID83_N)
+#define MAX_LAB 4           // at most four channels per ALT allele (split MNV, with strand)
 #define DEDUP_WIN 10000     // window for recognising one mutation reported twice
 
-enum { T_SBS96 = 0, T_ID83 = 1, NTYPES = 2 };
-static const char *type_names[NTYPES] = { "SBS96", "ID83" };
-static const int   type_nch[NTYPES]   = { SBS96_N, ID83_N };
+enum { T_SBS96 = 0, T_ID83 = 1, T_SBS384 = 2, T_ID415 = 3, NTYPES = 4 };
+static const char *type_names[NTYPES] = { "SBS96", "ID83", "SBS384", "ID415" };
+static const int   type_nch[NTYPES]   = { SBS96_N, ID83_N, SBS384_N, ID415_N };
+static const char *tsb_states = "TUBN";     // SigProfiler's order; ID415 adds Q
 
 typedef struct
 {
-    int type;               // T_SBS96 or T_ID83
+    int type;               // T_SBS96 .. T_ID415
     int ch;                 // channel index
     hts_pos_t pos;          // 0-based position SigProfiler reports
 }
@@ -88,7 +92,7 @@ typedef struct
 {
     bcf_hdr_t *hdr_in, *hdr_out;
     faidx_t *fai;
-    char *fasta_fname, *matrix_prefix, *list_fname;
+    char *fasta_fname, *matrix_prefix, *list_fname, *tsb_dir, *transcripts_fname, *tsb_bed_fname;
     char *tags[NTYPES];
     int enabled[NTYPES];
     int split_mnv, info_mode;
@@ -98,7 +102,7 @@ typedef struct
     // current chromosome, both as bcftools norm compares REF to it (IUPAC ->
     // first base) and as SigProfiler sees it (upper case, non-ACGT -> N)
     int chr_rid;
-    char *chr_norm, *chr_spmg;
+    char *chr_norm, *chr_spmg, *chr_tsb;   // chr_tsb: transcriptional strand T/U/B/N per base
     hts_pos_t chr_len;
     int chr_missing;
 
@@ -110,13 +114,24 @@ typedef struct
     size_t *offs;
     uint64_t *counts[NTYPES];   // nsmpl x nch
     seen_t *seen; int nseen, mseen, seen_rid;
+
+    // transcripts from --transcripts (plus = 1/0), or strand segments from
+    // --tsb-bed (plus = state letter): 0-based half-open intervals
+    int ntr, mtr;
+    struct { char *chr; hts_pos_t beg, end; int plus; } *tr;
 }
 args_t;
 
 static args_t args;
+static void load_transcripts(const char *fname);
+static void load_tsb_bed(const char *fname);
+static void add_sbs(allele_t *al, int ch, char bias, hts_pos_t pos);
 static char sbs96_labels[SBS96_N][8];
 static char id83_labels[ID83_N][12];
-static char id83_vcf_labels[ID83_N][12];   // ':' is the FORMAT separator, so use '_' in the VCF
+static int id83_rank[ID83_N];               // position of each ID83 key in lexicographic order (ID415 order)
+// channel names, SigProfiler's spelling and the VCF spelling (':' is the
+// FORMAT separator, so it is written as '_')
+static char **labels[NTYPES], **vcf_labels[NTYPES];
 
 const char *about(void)
 {
@@ -138,13 +153,22 @@ static const char *usage_text =
     "\n"
     "Plugin options:\n"
     "   -f, --fasta-ref FILE     Reference sequence in FASTA format (faidx-indexed) [required]\n"
-    "   -t, --types LIST         Channel sets to annotate: SBS96,ID83 [SBS96,ID83]\n"
+    "   -t, --types LIST         Channel sets to annotate: SBS96,ID83,SBS384,ID415\n"
+    "                            [SBS96,ID83, plus SBS384,ID415 when a strand annotation is given]\n"
     "   -m, --matrix PREFIX      Also write SigProfiler-style count matrices PREFIX.SBS96.tsv, PREFIX.ID83.tsv\n"
     "   -l, --list FILE          Also write one line per counted mutation: sample, chrom, pos, ref, alt, type, channel\n"
     "   -s, --split-mnv          Split 2 bp substitutions into two SBSs, as SigProfilerMatrixGenerator does\n"
     "   -I, --info               Annotate INFO instead of FORMAT; every record must have exactly one ALT\n"
-    "       --sbs-tag STR        FORMAT tag for SBS96 [SBS96]\n"
-    "       --id-tag STR         FORMAT tag for ID83 [ID83]\n"
+    "       --tsb-bed FILE       Transcriptional strand segments: chrom, 0-based start, end, T/U/B/N\n"
+    "                            (see data/ and scripts/tsb-bed-from-spmg.py; matches SigProfiler exactly)\n"
+    "       --tsb-dir DIR        Transcriptional strand from SigProfiler's installed reference,\n"
+    "                            e.g. .../references/chromosomes/tsb/GRCh38 (matches SigProfiler exactly)\n"
+    "       --transcripts FILE   Transcriptional strand from a transcript table in SigProfiler's format:\n"
+    "                            gene ID, transcript ID, chrom, strand (1/-1), start, end (1-based)\n"
+    "       --sbs-tag STR        Tag for SBS96 [SBS96]\n"
+    "       --id-tag STR         Tag for ID83 [ID83]\n"
+    "       --sbs384-tag STR     Tag for SBS384 [SBS384]\n"
+    "       --id415-tag STR      Tag for ID415 [ID415]\n"
     "\n"
     "Example:\n"
     "   bcftools norm -f ref.fa -m- in.bcf -Ou | bcftools +mutsigs -Ob -o out.bcf -- -f ref.fa -s -m counts\n"
@@ -194,10 +218,39 @@ static void init_labels(void)
     if ( n!=ID83_N ) error("Bug: %d ID83 labels\n", n);
     for (i=0; i<ID83_N; i++)
     {
-        strcpy(id83_vcf_labels[i], id83_labels[i]);
-        char *p;
-        for (p=id83_vcf_labels[i]; *p; p++) if ( *p==':' ) *p = '_';
+        id83_rank[i] = 0;
+        for (j=0; j<ID83_N; j++) if ( strcmp(id83_labels[j], id83_labels[i]) < 0 ) id83_rank[i]++;
     }
+
+    int t;
+    for (t=0; t<NTYPES; t++)
+    {
+        labels[t] = (char**) malloc(sizeof(char*)*type_nch[t]);
+        vcf_labels[t] = (char**) malloc(sizeof(char*)*type_nch[t]);
+    }
+    for (i=0; i<SBS96_N; i++) labels[T_SBS96][i] = strdup(sbs96_labels[i]);
+    for (i=0; i<ID83_N; i++) labels[T_ID83][i] = strdup(id83_labels[i]);
+    kstring_t str = {0,0,0};
+    for (j=0; j<4; j++)
+        for (i=0; i<SBS96_N; i++)
+        {
+            str.l = 0; ksprintf(&str, "%c:%s", tsb_states[j], sbs96_labels[i]);
+            labels[T_SBS384][j*SBS96_N + i] = strdup(str.s);
+        }
+    for (j=0; j<5; j++)
+        for (i=0; i<ID83_N; i++)
+        {
+            str.l = 0; ksprintf(&str, "%c:%s", "TUBNQ"[j], id83_labels[i]);
+            labels[T_ID415][j*ID83_N + id83_rank[i]] = strdup(str.s);
+        }
+    free(str.s);
+    for (t=0; t<NTYPES; t++)
+        for (i=0; i<type_nch[t]; i++)
+        {
+            vcf_labels[t][i] = strdup(labels[t][i]);
+            char *p;
+            for (p=vcf_labels[t][i]; *p; p++) if ( *p==':' ) *p = '_';
+        }
 }
 
 static int id83_index(const char *key)
@@ -226,7 +279,7 @@ static void parse_types(const char *str)
         if ( end ) *end = 0;
         for (i=0; i<NTYPES; i++)
             if ( !strcasecmp(beg, type_names[i]) ) { args.enabled[i] = 1; break; }
-        if ( i==NTYPES ) error("Error: unknown channel set \"%s\", expected SBS96 or ID83\n", beg);
+        if ( i==NTYPES ) error("Error: unknown channel set \"%s\", expected SBS96, ID83, SBS384 or ID415\n", beg);
         beg = end ? end+1 : NULL;
     }
     free(tmp);
@@ -237,9 +290,12 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
     memset(&args, 0, sizeof(args));
     args.hdr_in  = in;
     args.hdr_out = out;
-    args.tags[T_SBS96] = "SBS96";
-    args.tags[T_ID83]  = "ID83";
+    args.tags[T_SBS96]  = "SBS96";
+    args.tags[T_ID83]   = "ID83";
+    args.tags[T_SBS384] = "SBS384";
+    args.tags[T_ID415]  = "ID415";
     args.enabled[T_SBS96] = args.enabled[T_ID83] = 1;
+    args.enabled[T_SBS384] = args.enabled[T_ID415] = -1;   // on when a strand annotation is given
     args.chr_rid = -1;
     args.seen_rid = -1;
 
@@ -253,6 +309,11 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
         {"info",0,0,'I'},
         {"sbs-tag",1,0,1},
         {"id-tag",1,0,2},
+        {"sbs384-tag",1,0,3},
+        {"id415-tag",1,0,4},
+        {"tsb-dir",1,0,5},
+        {"transcripts",1,0,6},
+        {"tsb-bed",1,0,7},
         {"help",0,0,'h'},
         {0,0,0,0}
     };
@@ -269,12 +330,26 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
             case 'I': args.info_mode = 1; break;
             case  1 : args.tags[T_SBS96] = optarg; break;
             case  2 : args.tags[T_ID83] = optarg; break;
+            case  3 : args.tags[T_SBS384] = optarg; break;
+            case  4 : args.tags[T_ID415] = optarg; break;
+            case  5 : args.tsb_dir = optarg; break;
+            case  6 : args.transcripts_fname = optarg; break;
+            case  7 : args.tsb_bed_fname = optarg; break;
             case 'h':
             case '?':
             default: error("%s", usage_text); break;
         }
     }
     if ( !args.fasta_fname ) error("%sError: the --fasta-ref option is required\n\n", usage_text);
+    int have_tsb = (args.tsb_dir!=NULL) + (args.transcripts_fname!=NULL) + (args.tsb_bed_fname!=NULL);
+    if ( have_tsb > 1 ) error("Error: give only one of --tsb-bed, --tsb-dir and --transcripts\n");
+    for (i=T_SBS384; i<=T_ID415; i++)
+    {
+        if ( args.enabled[i]==-1 ) args.enabled[i] = have_tsb;
+        else if ( args.enabled[i] && !have_tsb ) error("Error: %s needs --tsb-bed, --tsb-dir or --transcripts\n", type_names[i]);
+    }
+    if ( args.transcripts_fname ) load_transcripts(args.transcripts_fname);
+    if ( args.tsb_bed_fname ) load_tsb_bed(args.tsb_bed_fname);
     args.fai = fai_load(args.fasta_fname);
     if ( !args.fai ) error("Error: could not load the reference %s\n", args.fasta_fname);
 
@@ -295,12 +370,12 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
     {
         if ( !args.enabled[i] ) continue;
         kstring_t hdr = {0,0,0};
+        const char *note = i==T_SBS96 ? "" : i==T_ID83 ? ", with ':' written as '_' (e.g. 1_Del_C_0 is 1:Del:C:0)"
+            : i==T_SBS384 ? ", with ':' written as '_' (e.g. T_A[C>T]G is T:A[C>T]G)" : ", with ':' written as '_' (e.g. Q_2_Del_R_0 is Q:2:Del:R:0)";
         if ( args.info_mode )
-            ksprintf(&hdr, "##INFO=<ID=%s,Number=.,Type=String,Description=\"SigProfilerMatrixGenerator %s channel(s) of the ALT allele%s\">", args.tags[i], type_names[i],
-                i==T_ID83 ? ", with ':' written as '_' (e.g. 1_Del_C_0 is 1:Del:C:0)" : "");
+            ksprintf(&hdr, "##INFO=<ID=%s,Number=.,Type=String,Description=\"SigProfilerMatrixGenerator %s channel(s) of the ALT allele%s\">", args.tags[i], type_names[i], note);
         else
-            ksprintf(&hdr, "##FORMAT=<ID=%s,Number=.,Type=String,Description=\"SigProfilerMatrixGenerator %s channel(s) of the ALT allele(s) carried in GT%s\">", args.tags[i], type_names[i],
-                i==T_ID83 ? ", with ':' written as '_' (e.g. 1_Del_C_0 is 1:Del:C:0)" : "");
+            ksprintf(&hdr, "##FORMAT=<ID=%s,Number=.,Type=String,Description=\"SigProfilerMatrixGenerator %s channel(s) of the ALT allele(s) carried in GT%s\">", args.tags[i], type_names[i], note);
         if ( bcf_hdr_append(out, hdr.s)!=0 ) error("Error: could not add the %s header line\n", args.tags[i]);
         free(hdr.s);
     }
@@ -328,12 +403,186 @@ static unsigned char ms_iupac2first(unsigned char c)
     return c;
 }
 
+// Chromosome names as SigProfiler normalises them: no "chr", M is MT
+static const char *spmg_chrom_name(const char *chr, kstring_t *str)
+{
+    str->l = 0;
+    if ( !strncasecmp(chr,"chr",3) ) chr += 3;
+    if ( !strcasecmp(chr,"M") || !strcasecmp(chr,"MT") ) kputs("MT", str);
+    else kputs(chr, str);
+    return str->s;
+}
+
+// SigProfiler's 6-column transcript table: gene ID, transcript ID, chrom,
+// strand (1/-1), 1-based start, 1-based inclusive end. Optional header.
+static void load_transcripts(const char *fname)
+{
+    htsFile *fp = hts_open(fname, "r");
+    if ( !fp ) error("Error: could not read %s\n", fname);
+    kstring_t line = {0,0,0}, name = {0,0,0};
+    int nline = 0;
+    while ( hts_getline(fp, KS_SEP_LINE, &line) > 0 )
+    {
+        nline++;
+        if ( !line.l || line.s[0]=='#' ) continue;
+        int nf = 0;
+        char *f[7], *p = line.s;
+        int tab = strchr(line.s,'\t') ? 1 : 0;
+        while ( nf<7 && *p )
+        {
+            while ( !tab && isspace((unsigned char)*p) ) p++;
+            f[nf++] = p;
+            while ( *p && (tab ? *p!='\t' : !isspace((unsigned char)*p)) ) p++;
+            if ( *p ) *p++ = 0;
+        }
+        if ( nf < 6 ) error("Error: %s line %d has fewer than six columns\n", fname, nline);
+        char *e1, *e2;
+        long beg = strtol(f[4], &e1, 10), end = strtol(f[5], &e2, 10);
+        if ( *e1 || *e2 )
+        {
+            if ( nline==1 ) continue;   // header
+            error("Error: %s line %d has invalid coordinates\n", fname, nline);
+        }
+        if ( strcmp(f[3],"1") && strcmp(f[3],"-1") ) error("Error: %s line %d: strand must be 1 or -1\n", fname, nline);
+        if ( beg < 1 || end < beg ) error("Error: %s line %d has an invalid interval\n", fname, nline);
+        if ( args.ntr == args.mtr )
+        {
+            args.mtr = args.mtr ? 2*args.mtr : 1024;
+            args.tr = realloc(args.tr, sizeof(*args.tr)*args.mtr);
+        }
+        args.tr[args.ntr].chr = strdup(spmg_chrom_name(f[2], &name));
+        args.tr[args.ntr].beg = beg - 1;
+        args.tr[args.ntr].end = end;
+        args.tr[args.ntr].plus = f[3][0]=='1';
+        args.ntr++;
+    }
+    free(line.s); free(name.s);
+    hts_close(fp);
+}
+
+// Strand segments: chrom, 0-based start, end, state (T/U/B/N); gzip allowed
+static void load_tsb_bed(const char *fname)
+{
+    htsFile *fp = hts_open(fname, "r");
+    if ( !fp ) error("Error: could not read %s\n", fname);
+    kstring_t line = {0,0,0}, name = {0,0,0};
+    int nline = 0;
+    while ( hts_getline(fp, KS_SEP_LINE, &line) > 0 )
+    {
+        nline++;
+        if ( !line.l || line.s[0]=='#' || !strncmp(line.s,"track",5) ) continue;
+        char *f[4], *p = line.s;
+        int nf = 0;
+        while ( nf<4 && p )
+        {
+            f[nf++] = p;
+            p = strchr(p, '\t');
+            if ( p ) *p++ = 0;
+        }
+        if ( nf < 4 ) error("Error: %s line %d has fewer than four columns\n", fname, nline);
+        char *e1, *e2;
+        long beg = strtol(f[1], &e1, 10), end = strtol(f[2], &e2, 10);
+        if ( *e1 || *e2 || beg < 0 || end < beg ) error("Error: %s line %d has invalid coordinates\n", fname, nline);
+        if ( !f[3][0] || !strchr("TUBN", f[3][0]) || f[3][1] ) error("Error: %s line %d: the state must be T, U, B or N\n", fname, nline);
+        if ( args.ntr == args.mtr )
+        {
+            args.mtr = args.mtr ? 2*args.mtr : 1024;
+            args.tr = realloc(args.tr, sizeof(*args.tr)*args.mtr);
+        }
+        args.tr[args.ntr].chr = strdup(spmg_chrom_name(f[0], &name));
+        args.tr[args.ntr].beg = beg;
+        args.tr[args.ntr].end = end;
+        args.tr[args.ntr].plus = f[3][0];
+        args.ntr++;
+    }
+    free(line.s); free(name.s);
+    hts_close(fp);
+}
+
+// Fill args.chr_tsb with T/U/B/N for the current chromosome
+static void load_tsb(const char *chr)
+{
+    hts_pos_t i, len = args.chr_len;
+    args.chr_tsb = (char*) malloc(len+1);
+    memset(args.chr_tsb, 'N', len);
+    args.chr_tsb[len] = 0;
+    kstring_t name = {0,0,0};
+    spmg_chrom_name(chr, &name);
+
+    if ( args.tsb_bed_fname )
+    {
+        int j;
+        for (j=0; j<args.ntr; j++)
+        {
+            if ( strcmp(args.tr[j].chr, name.s) ) continue;
+            hts_pos_t end = args.tr[j].end < len ? args.tr[j].end : len;
+            for (i=args.tr[j].beg; i<end; i++) args.chr_tsb[i] = args.tr[j].plus;
+        }
+    }
+    else if ( args.transcripts_fname )
+    {
+        // save_tsb_192: + strand only is U, - strand only is T, both is B
+        int32_t *plus = (int32_t*) calloc(len+1, sizeof(int32_t));
+        int32_t *minus = (int32_t*) calloc(len+1, sizeof(int32_t));
+        int j;
+        for (j=0; j<args.ntr; j++)
+        {
+            if ( strcmp(args.tr[j].chr, name.s) ) continue;
+            if ( args.tr[j].end > len ) error("Error: transcript %s:%"PRIhts_pos"-%"PRIhts_pos" exceeds the chromosome length %"PRIhts_pos"\n", chr, args.tr[j].beg+1, args.tr[j].end, len);
+            int32_t *d = args.tr[j].plus ? plus : minus;
+            d[args.tr[j].beg]++;
+            d[args.tr[j].end]--;
+        }
+        int32_t np = 0, nm = 0;
+        for (i=0; i<len; i++)
+        {
+            np += plus[i]; nm += minus[i];
+            args.chr_tsb[i] = np && nm ? 'B' : np ? 'U' : nm ? 'T' : 'N';
+        }
+        free(plus); free(minus);
+    }
+    else if ( args.tsb_dir )
+    {
+        // SigProfiler's installed binary chromosome: one byte per base,
+        // 0-15 = 4*state + base, 16-19 = state of an N base
+        kstring_t fn = {0,0,0};
+        const char *alias[4] = { name.s, chr, NULL, NULL };
+        kstring_t chr_name = {0,0,0};
+        ksprintf(&chr_name, "chr%s", name.s);
+        alias[2] = chr_name.s;
+        FILE *fp = NULL;
+        int k;
+        for (k=0; k<3 && !fp; k++)
+        {
+            fn.l = 0; ksprintf(&fn, "%s/%s.txt", args.tsb_dir, alias[k]);
+            fp = fopen(fn.s, "rb");
+        }
+        if ( !fp )
+            fprintf(stderr, "Warning: no %s/%s.txt, transcriptional strand of %s set to N\n", args.tsb_dir, name.s, chr);
+        else
+        {
+            hts_pos_t n = 0;
+            int c;
+            while ( (c = fgetc(fp)) != EOF )
+            {
+                if ( n < len ) args.chr_tsb[n] = c < 16 ? "NTUB"[c/4] : c < 20 ? "NTUB"[c-16] : 'N';
+                n++;
+            }
+            fclose(fp);
+            if ( n != len )
+                fprintf(stderr, "Warning: %s has %"PRIhts_pos" bases, but %s in %s has %"PRIhts_pos"\n", fn.s, n, chr, args.fasta_fname, len);
+        }
+        free(fn.s); free(chr_name.s);
+    }
+    free(name.s);
+}
+
 // Load the whole chromosome; returns 0 if it is not in the FASTA
 static int load_chrom(bcf1_t *rec)
 {
     if ( args.chr_rid == rec->rid ) return !args.chr_missing;
-    free(args.chr_norm); free(args.chr_spmg);
-    args.chr_norm = args.chr_spmg = NULL;
+    free(args.chr_norm); free(args.chr_spmg); free(args.chr_tsb);
+    args.chr_norm = args.chr_spmg = args.chr_tsb = NULL;
     args.chr_rid = rec->rid;
     args.chr_missing = 0;
     const char *chr = bcf_seqname(args.hdr_in, rec);
@@ -356,6 +605,7 @@ static int load_chrom(bcf1_t *rec)
         args.chr_norm[i] = ms_iupac2first((unsigned char)args.chr_norm[i]);
     }
     args.chr_spmg[len] = 0;
+    if ( args.tsb_dir || args.transcripts_fname || args.tsb_bed_fname ) load_tsb(chr);
     return 1;
 }
 
@@ -427,8 +677,11 @@ static void add_label(allele_t *al, int type, int ch, hts_pos_t pos)
     al->nlab++;
 }
 
-// catalogue_generator_single; start is 1-based
-static int classify_sbs(hts_pos_t start, char ref, char alt)
+static inline char revbias(char b) { return b=='T' ? 'U' : b=='U' ? 'T' : b; }
+
+// catalogue_generator_single; start is 1-based. *bias is the transcriptional
+// strand (T/U/B/N) of the pyrimidine reference base.
+static int classify_sbs(hts_pos_t start, char ref, char alt, char *bias)
 {
     if ( start < 3 ) return -1;
     char seq[5];
@@ -439,8 +692,10 @@ static int classify_sbs(hts_pos_t start, char ref, char alt)
     for (i=0; i<5; i++)
         if ( !in_acgt(seq[i]) ) return -1;     // not a key of SigProfiler's 6144 table
     char l = seq[1], r = seq[3];
+    *bias = args.chr_tsb ? args.chr_tsb[start-1] : 'N';
     if ( ref=='A' || ref=='G' )
     {
+        *bias = revbias(*bias);
         char tmp = l;
         l = comp(r); r = comp(tmp);
         ref = comp(ref); alt = comp(alt);
@@ -500,7 +755,7 @@ static int microhomology(hts_pos_t start, hts_pos_t fwd_beg, const char *seq, in
 }
 
 // ref and mut are upper-case; start is 1-based
-static int classify_indel(hts_pos_t start, const char *ref, const char *mut)
+static int classify_indel(hts_pos_t start, const char *ref, const char *mut, char *bias)
 {
     char base;
     if ( !spmg_base(start-1, &base) ) return -1;
@@ -514,6 +769,18 @@ static int classify_indel(hts_pos_t start, const char *ref, const char *mut)
 
     const char *seq = is_del ? ref+1 : mut+1;
     int L = is_del ? rlen-1 : mlen-1;
+
+    // transcriptional strand of the anchor base, flipped for a purine first
+    // base; "Q" when the indel's repeat sequence mixes purines and pyrimidines
+    *bias = args.chr_tsb ? args.chr_tsb[start-1] : 'N';
+    if ( seq[0]=='G' || seq[0]=='A' ) *bias = revbias(*bias);
+    int i, pyr = 1, pur = 1;
+    for (i=0; i<L; i++)
+    {
+        if ( seq[i]=='C' || seq[i]=='T' ) pur = 0;
+        else pyr = 0;
+    }
+    if ( !pyr && !pur && *bias!='N' ) *bias = 'Q';
     hts_pos_t right_beg = is_del ? start+L : start;
     int64_t slen = repeat_len(start, right_beg, seq, L);
     if ( slen<0 ) return -1;
@@ -569,28 +836,30 @@ static void classify_allele(bcf1_t *rec, int ial, allele_t *al)
     if ( rlen==1 && alen==1 )
     {
         // SBS: SigProfiler accepts upper-case A/C/G/T only here
-        if ( !args.enabled[T_SBS96] || !in_acgt(r[0]) || !in_acgt(a[0]) || r[0]==a[0] ) return;
-        int ch = classify_sbs(start, r[0], a[0]);
-        if ( ch>=0 ) add_label(al, T_SBS96, ch, al->npos);
+        if ( !(args.enabled[T_SBS96] || args.enabled[T_SBS384]) || !in_acgt(r[0]) || !in_acgt(a[0]) || r[0]==a[0] ) return;
+        char bias;
+        int ch = classify_sbs(start, r[0], a[0], &bias);
+        if ( ch>=0 ) add_sbs(al, ch, bias, al->npos);
         return;
     }
     if ( rlen==2 && alen==2 )
     {
         // 2 bp substitution: SigProfiler splits it into two SBSs, or drops the
         // whole record if any base is not A/C/G/T or is unchanged
-        if ( !args.enabled[T_SBS96] || !args.split_mnv ) return;
+        if ( !(args.enabled[T_SBS96] || args.enabled[T_SBS384]) || !args.split_mnv ) return;
         for (i=0; i<2; i++)
             if ( !in_acgt(r[i]) || !in_acgt(a[i]) || r[i]==a[i] ) return;
         for (i=0; i<2; i++)
         {
-            int ch = classify_sbs(start+i, r[i], a[i]);
-            if ( ch>=0 ) add_label(al, T_SBS96, ch, al->npos+i);
+            char bias;
+            int ch = classify_sbs(start+i, r[i], a[i], &bias);
+            if ( ch>=0 ) add_sbs(al, ch, bias, al->npos+i);
         }
         return;
     }
 
     // everything else goes down SigProfiler's indel path, upper-cased
-    if ( !args.enabled[T_ID83] ) return;
+    if ( !args.enabled[T_ID83] && !args.enabled[T_ID415] ) return;
     char *R = strdup(r), *A = strdup(a);
     for (i=0; i<rlen; i++) R[i] = toupper((unsigned char)R[i]);
     for (i=0; i<alen; i++) A[i] = toupper((unsigned char)A[i]);
@@ -599,10 +868,21 @@ static void classify_allele(bcf1_t *rec, int ial, allele_t *al)
     for (i=0; ok && i<alen; i++) if ( !in_acgt(A[i]) ) ok = 0;
     if ( ok )
     {
-        int ch = classify_indel(start, R, A);
-        if ( ch>=0 ) add_label(al, T_ID83, ch, al->npos);
+        char bias;
+        int ch = classify_indel(start, R, A, &bias);
+        if ( ch>=0 )
+        {
+            if ( args.enabled[T_ID83] ) add_label(al, T_ID83, ch, al->npos);
+            if ( args.enabled[T_ID415] ) add_label(al, T_ID415, (strchr("TUBNQ",bias)-"TUBNQ")*ID83_N + id83_rank[ch], al->npos);
+        }
     }
     free(R); free(A);
+}
+
+static void add_sbs(allele_t *al, int ch, char bias, hts_pos_t pos)
+{
+    if ( args.enabled[T_SBS96] ) add_label(al, T_SBS96, ch, pos);
+    if ( args.enabled[T_SBS384] ) add_label(al, T_SBS384, (strchr(tsb_states,bias)-tsb_states)*SBS96_N + ch, pos);
 }
 
 /* -------- de-duplication for the matrix -------- */
@@ -697,7 +977,7 @@ bcf1_t *process(bcf1_t *rec)
             {
                 if ( al->lab[k].type!=t ) continue;
                 if ( args.str[t].l ) kputc(',', &args.str[t]);
-                kputs(t==T_SBS96 ? sbs96_labels[al->lab[k].ch] : id83_vcf_labels[al->lab[k].ch], &args.str[t]);
+                kputs(vcf_labels[t][al->lab[k].ch], &args.str[t]);
             }
             if ( args.str[t].l && bcf_update_info_string(args.hdr_out, rec, args.tags[t], args.str[t].s)!=0 )
                 error("Error: failed to set INFO/%s at %s:%"PRIhts_pos"\n", args.tags[t], chr, rec->pos+1);
@@ -717,7 +997,7 @@ bcf1_t *process(bcf1_t *rec)
                 if ( args.counts[t] ) args.counts[t][lab->ch]++;
                 if ( args.list_fp )
                     fprintf(args.list_fp, "all\t%s\t%"PRIhts_pos"\t%s\t%s\t%s\t%s\n", chr, lab->pos+1, al->nref.s, al->nalt.s,
-                        type_names[t], t==T_SBS96 ? sbs96_labels[lab->ch] : id83_labels[lab->ch]);
+                        type_names[t], labels[t][lab->ch]);
             }
             return rec;
         }
@@ -741,7 +1021,7 @@ bcf1_t *process(bcf1_t *rec)
         args.fmt_vals = (char**) realloc(args.fmt_vals, sizeof(char*)*args.nsmpl);
         args.offs = (size_t*) realloc(args.offs, sizeof(size_t)*args.nsmpl*NTYPES);
     }
-    int nset[NTYPES] = {0,0};
+    int nset[NTYPES] = {0};
     for (t=0; t<NTYPES; t++) args.str[t].l = 0;
 
     for (i=0; i<args.nsmpl; i++)
@@ -755,7 +1035,7 @@ bcf1_t *process(bcf1_t *rec)
             int ial = bcf_gt_allele(gt[j]);
             if ( ial>0 && ial<nals ) args.carried[ial] = 1;
         }
-        int nlab[NTYPES] = {0,0};
+        int nlab[NTYPES] = {0};
         for (t=0; t<NTYPES; t++) args.offs[i*NTYPES+t] = args.str[t].l;
         for (j=1; j<nals; j++)
         {
@@ -767,9 +1047,9 @@ bcf1_t *process(bcf1_t *rec)
             {
                 lab_t *lab = &al->lab[k];
                 t = lab->type;
-                const char *name = t==T_SBS96 ? sbs96_labels[lab->ch] : id83_labels[lab->ch];
+                const char *name = labels[t][lab->ch];
                 if ( nlab[t] ) kputc(',', &args.str[t]);
-                kputs(t==T_SBS96 ? name : id83_vcf_labels[lab->ch], &args.str[t]);
+                kputs(vcf_labels[t][lab->ch], &args.str[t]);
                 nlab[t]++;
                 if ( !count ) continue;
                 if ( args.counts[t] ) args.counts[t][(size_t)i*type_nch[t] + lab->ch]++;
@@ -808,7 +1088,7 @@ static void write_matrix(int t)
     fprintf(fp, "\n");
     for (i=0; i<type_nch[t]; i++)
     {
-        fprintf(fp, "%s", t==T_SBS96 ? sbs96_labels[i] : id83_labels[i]);
+        fprintf(fp, "%s", labels[t][i]);
         for (j=0; j<(args.nsmpl ? args.nsmpl : 1); j++) fprintf(fp, "\t%"PRIu64, args.counts[t][(size_t)j*type_nch[t] + i]);
         fprintf(fp, "\n");
     }
@@ -825,6 +1105,15 @@ void destroy(void)
     fai_destroy(args.fai);
     free(args.chr_norm);
     free(args.chr_spmg);
+    free(args.chr_tsb);
+    for (i=0; i<args.ntr; i++) free(args.tr[i].chr);
+    free(args.tr);
+    for (t=0; t<NTYPES; t++)
+    {
+        int j;
+        for (j=0; j<type_nch[t]; j++) { free(labels[t][j]); free(vcf_labels[t][j]); }
+        free(labels[t]); free(vcf_labels[t]);
+    }
     free(args.gt_arr);
     for (i=0; i<args.mals; i++) { free(args.als[i].nref.s); free(args.als[i].nalt.s); }
     free(args.als);

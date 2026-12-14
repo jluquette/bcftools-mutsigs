@@ -11,9 +11,15 @@ for seed in "$@"; do
     d=$(mktemp -d)
     python3 "$here/../gen_data.py" "$seed" "$d/t"
     "$here/make_inputs.sh" "$bcftools" "$d/t.fa" "$d/t.vcf" "$d/in"     # also writes $d/split.bcf
-    $bcftools +mutsigs "$d/split.bcf" -Ov -o "$d/annot.vcf" -- -f "$d/t.fa" -s -m "$d/ours" -l "$d/ours.list.tsv" 2>/dev/null
-    "$python" -I "$here/run_spmg.py" "$d/t.fa" "$d/in" "$d/spmg" > "$d/spmg.log" 2>&1
-    echo "== seed $seed"
-    if python3 "$here/compare.py" "$d/ours" "$d/spmg"; then rm -rf "$d"; else fail=1; echo "kept $d"; fi
+    SPMG_TSB_COPY="$d/tsb" "$python" -I "$here/run_spmg.py" "$d/t.fa" "$d/in" "$d/spmg" "$d/t.transcripts.txt" > "$d/spmg.log" 2>&1
+    seed_ok=1
+    # strand from the transcript table, SigProfiler's binary files, and a BED made from them
+    python3 "$here/../../scripts/tsb-bed-from-spmg.py" "$d/tsb" | gzip > "$d/tsb.bed.gz"
+    for src in "--transcripts $d/t.transcripts.txt" "--tsb-dir $d/tsb" "--tsb-bed $d/tsb.bed.gz"; do
+        $bcftools +mutsigs "$d/split.bcf" -Ov -o "$d/annot.vcf" -- -f "$d/t.fa" -s -m "$d/ours" -l "$d/ours.list.tsv" $src 2>/dev/null
+        echo "== seed $seed, ${src%% *}"
+        python3 "$here/compare.py" "$d/ours" "$d/spmg" || seed_ok=0
+    done
+    if [ $seed_ok = 1 ]; then rm -rf "$d"; else fail=1; echo "kept $d"; fi
 done
 exit $fail

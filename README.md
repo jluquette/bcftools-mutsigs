@@ -64,12 +64,15 @@ Records `bcftools norm` itself leaves alone (REF not matching the reference,
 | Option | Meaning |
 | --- | --- |
 | `-f, --fasta-ref FILE` | Reference FASTA (indexed with `.fai`, created if missing). Required. |
-| `-t, --types LIST` | Channel sets to annotate, `SBS96`, `ID83` or both (default both). |
+| `-t, --types LIST` | Channel sets to annotate: `SBS96`, `ID83`, `SBS384`, `ID415` (default SBS96,ID83, plus SBS384,ID415 when a strand source is given). |
 | `-s, --split-mnv` | Split 2 bp substitutions into two SBSs, as SigProfilerMatrixGenerator does. Off by default. |
 | `-m, --matrix PREFIX` | Also write `PREFIX.SBS96.tsv` and `PREFIX.ID83.tsv`, channels x samples, in SigProfiler's row order and `MutationType` layout. |
 | `-l, --list FILE` | Also write one line per counted mutation (sample, chrom, pos, ref, alt, type, channel), like SigProfiler's `seqInfo` output. |
 | `-I, --info` | Write the channels to INFO instead of FORMAT. Every record must have exactly one ALT allele; the plugin stops with an error at the first multi-allelic record. |
-| `--sbs-tag STR`, `--id-tag STR` | Tag names (defaults `SBS96`, `ID83`). |
+| `--transcripts FILE` | Strand source: a SigProfiler-style transcript table (gene, transcript, chrom, strand 1/-1, start, end; 1-based). |
+| `--tsb-bed FILE` | Strand source: BED of chrom, start, end, state (`T`/`U`/`B`/`N`), plain or gzipped. |
+| `--tsb-dir DIR` | Strand source: SigProfiler's installed binary chromosomes (`.../references/chromosomes/tsb/GRCh38`). |
+| `--sbs-tag`, `--id-tag`, `--sbs384-tag`, `--id415-tag STR` | Tag names (defaults `SBS96`, `ID83`, `SBS384`, `ID415`). |
 
 The plugin holds one chromosome of the reference in memory at a time (about
 250 MB for human chr1).
@@ -95,6 +98,29 @@ bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa --info
 With samples, `-m` and `-l` still count each sample from its GT, giving the
 same matrices as FORMAT mode. In a sites-only VCF, each record is counted once
 in a single matrix column named `all`.
+
+### Transcribed strand: SBS384 and ID415
+
+Give one strand source to add `SBS384` (e.g. `U:A[C>T]G`, written `U_A[C>T]G` in the VCF because FORMAT values cannot contain `:`)
+and `ID415` (e.g. `T:1:Del:C:0`, written `T_1_Del_C_0` in the VCF) with
+SigProfiler's T/U/B/N (and Q for ID415) prefixes.
+
+To match SigProfiler exactly for GRCh37/GRCh38, use the strand data its
+installed reference actually uses. SigProfiler's shipped transcript files do
+not reproduce its own installed binaries (segments are off by one base), so
+convert the installed binaries once into a small BED (about 285 KB gzipped
+for GRCh38):
+
+```sh
+python scripts/tsb-bed-from-spmg.py \
+  .../SigProfilerMatrixGenerator/references/chromosomes/tsb/GRCh38 \
+  | bgzip > GRCh38.tsb.bed.gz
+bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa --tsb-bed GRCh38.tsb.bed.gz
+```
+
+`--tsb-dir` reads those binaries directly, and `--transcripts` builds the
+strand states from any transcript table (for other genomes), with the same
+rule as SigProfiler's `save_tsb_192`.
 
 ## Classification rules
 

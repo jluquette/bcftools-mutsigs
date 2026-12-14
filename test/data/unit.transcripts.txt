@@ -1,0 +1,4 @@
+gene	transcript	chrom	strand	start	end
+G1	T1	1	1	2	12
+G2	T2	1	-1	8	25
+G3	T3	chrX	-1	1	16

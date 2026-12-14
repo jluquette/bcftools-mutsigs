@@ -8,7 +8,11 @@ anything else = 16, i.e. no transcript annotation) and the genome's checksum
 manifest is replaced with checksums of these files. Everything else is SPMG's
 unmodified code.
 
-Usage: run_spmg.py REF.fa VCF_DIR OUT_DIR
+Usage: run_spmg.py REF.fa VCF_DIR OUT_DIR [TRANSCRIPTS]
+
+TRANSCRIPTS is a transcript table in SPMG's 6-column format (gene ID,
+transcript ID, chrom, strand 1/-1, 1-based start, end). If given, SPMG's own
+save_tsb builds the transcriptional-strand annotation into the binary files.
 
 VCF_DIR holds one VCF per sample (SPMG's input convention). Writes
 OUT_DIR/SBS96.tsv and OUT_DIR/ID83.tsv (matrices) and OUT_DIR/seqinfo.tsv
@@ -41,6 +45,7 @@ def read_fasta(path):
 
 def main():
     ref_fa, vcf_dir, out_dir = sys.argv[1:4]
+    transcripts = sys.argv[4] if len(sys.argv) > 4 else None
     os.makedirs(out_dir, exist_ok=True)
     volume = tempfile.mkdtemp(prefix="spmg_volume_")
     os.environ["SIGPROFILERMATRIXGENERATOR_VOLUME"] = volume
@@ -51,12 +56,24 @@ def main():
     tsb_dir = ref_install.reference_dir().get_tsb_dir() / GENOME
     tsb_dir.mkdir(parents=True, exist_ok=True)
     code = {"A": 0, "C": 1, "G": 2, "T": 3}
+    seqs = read_fasta(ref_fa)
+    if transcripts:
+        from SigProfilerMatrixGenerator.scripts import save_tsb_192
+        str_dir = tempfile.mkdtemp(prefix="spmg_str_")
+        tr_dir = tempfile.mkdtemp(prefix="spmg_tr_")
+        for chrom, seq in seqs.items():
+            with open(os.path.join(str_dir, chrom + ".txt"), "w") as f:
+                f.write("".join(b if b in "ACGT" else "N" for b in seq.upper()))
+        shutil.copy(transcripts, os.path.join(tr_dir, "transcripts.txt"))
+        save_tsb_192.save_tsb(str_dir, tr_dir, str(tsb_dir))
     checksums = {}
-    for chrom, seq in read_fasta(ref_fa).items():
-        data = bytes(code.get(b, 16) for b in seq.upper())
+    for chrom, seq in seqs.items():
         fn = tsb_dir / f"{chrom}.txt"
-        fn.write_bytes(data)
-        checksums[chrom] = hashlib.md5(data).hexdigest()
+        if not transcripts:
+            fn.write_bytes(bytes(code.get(b, 16) for b in seq.upper()))
+        checksums[chrom] = hashlib.md5(fn.read_bytes()).hexdigest()
+    if os.environ.get("SPMG_TSB_COPY"):         # keep the binary files for the plugin
+        shutil.copytree(tsb_dir, os.environ["SPMG_TSB_COPY"], dirs_exist_ok=True)
     rgm.CHECKSUMS[GENOME] = checksums
 
     from SigProfilerMatrixGenerator.scripts import SigProfilerMatrixGeneratorFunc as spmg
@@ -68,15 +85,18 @@ def main():
         "test", GENOME, in_dir, plot=False, seqInfo=True, tsb_stat=False
     )
 
-    m96 = mats["96"]
-    m96.index.name = "MutationType"
-    m96.to_csv(os.path.join(out_dir, "SBS96.tsv"), sep="\t")
-    id83 = os.path.join(in_dir, "output", "ID", "test.ID83.all")
-    if os.path.exists(id83):
-        shutil.copy(id83, os.path.join(out_dir, "ID83.tsv"))
+    for ctx in ("96", "384"):
+        m = mats[ctx]
+        m.index.name = "MutationType"
+        m.to_csv(os.path.join(out_dir, "SBS%s.tsv" % ctx), sep="\t")
+    for ctx in ("ID83", "ID415"):
+        fn = os.path.join(in_dir, "output", "ID", "test.%s.all" % ctx)
+        if os.path.exists(fn):
+            shutil.copy(fn, os.path.join(out_dir, ctx + ".tsv"))
 
     rows = []
-    for kind, sub, cut in (("SBS96", "SNV", lambda k: k[3:10]), ("ID83", "ID", lambda k: k[2:])):
+    for kind, sub, cut in (("SBS96", "SNV", lambda k: k[3:10]), ("ID83", "ID", lambda k: k[2:]),
+                           ("SBS384", "SNV", lambda k: k[0:2] + k[3:10]), ("ID415", "ID", lambda k: k)):
         seq_dir = os.path.join(in_dir, "output", "vcf_files", sub)
         if not os.path.isdir(seq_dir):
             continue

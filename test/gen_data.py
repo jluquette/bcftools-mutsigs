@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Generate a random reference + multi-sample VCF exercising SBS96 edge cases.
+"""Generate a random reference, transcript table and multi-sample VCF
+exercising SBS96/ID83 edge cases.
 
-Usage: gen_data.py SEED OUT_PREFIX     -> OUT_PREFIX.fa, OUT_PREFIX.vcf
+Usage: gen_data.py SEED OUT_PREFIX
+       -> OUT_PREFIX.fa, OUT_PREFIX.vcf, OUT_PREFIX.transcripts.txt
 """
 import random
 import sys
@@ -165,3 +167,15 @@ with open(prefix + ".vcf", "w") as f:
         nalt = alt.count(",") + 1
         f.write("%s\t%d\t.\t%s\t%s\t.\t.\t.\tGT\t%s\n" % (
             c, pos, ref, alt, "\t".join(gt(nalt) for _ in range(nsmpl))))
+
+# transcripts in SigProfiler's 6-column format, overlapping on both strands
+# (kept away from chromosome ends: SigProfiler strips bytes 9-13 from the
+# ends of its binary chromosome, which this plugin does not reproduce)
+with open(prefix + ".transcripts.txt", "w") as f:
+    f.write("Gene stable ID\tTranscript stable ID\tChromosome/scaffold name\tStrand\t"
+            "Transcript start (bp)\tTranscript end (bp)\n")
+    for c, n in chroms.items():
+        for i in range(n // 150):
+            beg = rng.randint(5, n - 50)
+            end = min(beg + rng.randint(1, 800), n - 5)
+            f.write("G%s.%d\tT%s.%d\t%s\t%s\t%d\t%d\n" % (c, i, c, i, c, rng.choice(["1", "-1"]), beg, end))

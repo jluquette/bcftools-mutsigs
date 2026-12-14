@@ -3,7 +3,7 @@
 
 Usage: compare.py OURS_PREFIX SPMG_DIR
 
-OURS_PREFIX.SBS96.tsv, OURS_PREFIX.ID83.tsv: matrices from `-m OURS_PREFIX`
+OURS_PREFIX.{SBS96,ID83,SBS384,ID415}.tsv: matrices from `-m OURS_PREFIX`
 OURS_PREFIX.list.tsv: per-mutation list from `-l`
 SPMG_DIR: output of run_spmg.py
 
@@ -19,6 +19,14 @@ ours, spmg = sys.argv[1:3]
 ok = True
 
 
+def rows(m):
+    seen = []
+    for k in m:
+        if k[0] not in seen:
+            seen.append(k[0])
+    return seen
+
+
 def read_matrix(path):
     if not os.path.exists(path):
         return {}
@@ -28,10 +36,11 @@ def read_matrix(path):
     return {(r[0], s): int(float(v)) for r in rows[1:] for s, v in zip(hdr, r[1:])}
 
 
-for kind in ("SBS96", "ID83"):
+for kind in ("SBS96", "ID83", "SBS384", "ID415"):
     a = read_matrix("%s.%s.tsv" % (ours, kind))
     b = read_matrix("%s/%s.tsv" % (spmg, kind))
-    rows_a = [k[0] for k in a]
+    if not a and not b:
+        continue
     keys = set(a) | set(b)
     diff = sorted(k for k in keys if a.get(k, 0) != b.get(k, 0))
     if diff:
@@ -39,9 +48,9 @@ for kind in ("SBS96", "ID83"):
         print("%s matrix differs in %d cells, e.g.:" % (kind, len(diff)))
         for k in diff[:10]:
             print("  %s %s ours=%d spmg=%d" % (k[0], k[1], a.get(k, 0), b.get(k, 0)))
-    if b and set(k[0] for k in a) != set(k[0] for k in b):
+    if [k for k in rows(a)] != [k for k in rows(b)]:
         ok = False
-        print("%s matrix rows differ" % kind)
+        print("%s matrix rows differ (names or order)" % kind)
     print("%s matrix: total ours=%d spmg=%d" % (kind, sum(a.values()), sum(b.values())))
 
 mine = Counter()
