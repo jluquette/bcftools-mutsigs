@@ -1,0 +1,32 @@
+##fileformat=VCFv4.2
+##FILTER=<ID=PASS,Description="All filters passed">
+##contig=<ID=1,length=34>
+##contig=<ID=chrX,length=16>
+##contig=<ID=2,length=10>
+##INFO=<ID=SBS96,Number=.,Type=String,Description="SigProfilerMatrixGenerator SBS96 channel(s) of the ALT allele">
+##INFO=<ID=ID83,Number=.,Type=String,Description="SigProfilerMatrixGenerator ID83 channel(s) of the ALT allele, with ':' written as '_' (e.g. 1_Del_C_0 is 1:Del:C:0)">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+1	1	pos1	G	T	.	.	.
+1	1	del_at_start	GA	G	.	.	ID83=1_Del_T_0
+1	3	plain_T	T	C	.	.	SBS96=A[T>C]T
+1	4	del_1bp_T	TA	T	.	.	ID83=1_Del_T_0
+1	5	purine_A	A	G	.	.	SBS96=G[T>C]A
+1	7	del_3bp_R0	AGCC	A	.	.	ID83=3_Del_R_0
+1	9	multi	C	A	.	.	SBS96=G[C>A]C
+1	9	multi	C	T	.	.	SBS96=G[C>T]C
+1	9	multi	C	G	.	.	SBS96=G[C>G]C
+1	11	mismatch	A	G	.	.	.
+1	12	ins_A_left_aligned	G	GA	.	.	ID83=1_Ins_T_2
+1	14	N_at_plus2	A	C	.	.	.
+1	17	N_at_minus1	C	T	.	.	.
+1	19	mnv2	TA	CG	.	.	SBS96=T[T>C]A,C[T>C]A
+1	20	complex_counted_as_del	AGG	T	.	.	ID83=2_Del_R_0
+1	22	del_microhomology	GCAT	G	.	.	ID83=3_Del_M_1
+1	23	snv_c_t	C	T	.	.	SBS96=G[C>T]A
+1	24	mnv3	ATC	CGA	.	.	.
+1	28	snv_and_indel	G	A	.	.	SBS96=T[C>T]G
+1	28	snv_and_indel	G	GT	.	.	ID83=1_Ins_T_0
+1	28	ins_3bp_repeat	G	GATT	.	.	ID83=3_Ins_R_1
+1	33	end_minus1	C	T	.	.	.
+chrX	6	softmasked_ctx	C	T	.	.	SBS96=A[C>T]G
+chrX	8	star	T	*	.	.	.

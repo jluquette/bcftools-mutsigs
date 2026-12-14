@@ -68,7 +68,8 @@ Records `bcftools norm` itself leaves alone (REF not matching the reference,
 | `-s, --split-mnv` | Split 2 bp substitutions into two SBSs, as SigProfilerMatrixGenerator does. Off by default. |
 | `-m, --matrix PREFIX` | Also write `PREFIX.SBS96.tsv` and `PREFIX.ID83.tsv`, channels x samples, in SigProfiler's row order and `MutationType` layout. |
 | `-l, --list FILE` | Also write one line per counted mutation (sample, chrom, pos, ref, alt, type, channel), like SigProfiler's `seqInfo` output. |
-| `--sbs-tag STR`, `--id-tag STR` | FORMAT tag names (defaults `SBS96`, `ID83`). |
+| `-I, --info` | Write the channels to INFO instead of FORMAT. Every record must have exactly one ALT allele; the plugin stops with an error at the first multi-allelic record. |
+| `--sbs-tag STR`, `--id-tag STR` | Tag names (defaults `SBS96`, `ID83`). |
 
 The plugin holds one chromosome of the reference in memory at a time (about
 250 MB for human chr1).
@@ -77,6 +78,23 @@ Standard plugin options (`-r`, `-R`, `-t`, `-T`, `-O`, `-o`, `--threads`, ...)
 work as for any bcftools plugin. Filter genotypes or records beforehand with
 `bcftools view` if you want to count only PASS calls; like SigProfiler, the
 plugin ignores FILTER and QUAL.
+
+### INFO mode for biallelic VCFs
+
+When every record has a single ALT allele, its channels can live in INFO:
+
+```sh
+bcftools +mutsigs in.bcf -Ob -o out.bcf -- -f ref.fa --info
+```
+
+```
+1  5  A  G     .  .  SBS96=G[T>C]A
+1  7  AGCC  A  .  .  ID83=3_Del_R_0
+```
+
+With samples, `-m` and `-l` still count each sample from its GT, giving the
+same matrices as FORMAT mode. In a sites-only VCF, each record is counted once
+in a single matrix column named `all`.
 
 ## Classification rules
 

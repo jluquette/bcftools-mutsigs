@@ -91,7 +91,7 @@ typedef struct
     char *fasta_fname, *matrix_prefix, *list_fname;
     char *tags[NTYPES];
     int enabled[NTYPES];
-    int split_mnv;
+    int split_mnv, info_mode;
     int nsmpl;
     FILE *list_fp;
 
@@ -130,6 +130,7 @@ static const char *usage_text =
     "       its GT, so multi-allelic sites are classified per allele. Genotypes that\n"
     "       carry nothing classifiable are set to missing.\n"
     "       The input must be normalised: bcftools norm -f ref.fa -m-\n"
+    "       With --info, records must be biallelic and the channel goes to INFO.\n"
     "\n"
     "Usage: bcftools +mutsigs [General Options] -- [Plugin Options]\n"
     "Options:\n"
@@ -141,6 +142,7 @@ static const char *usage_text =
     "   -m, --matrix PREFIX      Also write SigProfiler-style count matrices PREFIX.SBS96.tsv, PREFIX.ID83.tsv\n"
     "   -l, --list FILE          Also write one line per counted mutation: sample, chrom, pos, ref, alt, type, channel\n"
     "   -s, --split-mnv          Split 2 bp substitutions into two SBSs, as SigProfilerMatrixGenerator does\n"
+    "   -I, --info               Annotate INFO instead of FORMAT; every record must have exactly one ALT\n"
     "       --sbs-tag STR        FORMAT tag for SBS96 [SBS96]\n"
     "       --id-tag STR         FORMAT tag for ID83 [ID83]\n"
     "\n"
@@ -248,13 +250,14 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
         {"matrix",1,0,'m'},
         {"list",1,0,'l'},
         {"split-mnv",0,0,'s'},
+        {"info",0,0,'I'},
         {"sbs-tag",1,0,1},
         {"id-tag",1,0,2},
         {"help",0,0,'h'},
         {0,0,0,0}
     };
     int c, i;
-    while ((c = getopt_long(argc, argv, "f:t:m:l:sh?",loptions,NULL)) >= 0)
+    while ((c = getopt_long(argc, argv, "f:t:m:l:sIh?",loptions,NULL)) >= 0)
     {
         switch (c)
         {
@@ -263,6 +266,7 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
             case 'm': args.matrix_prefix = optarg; break;
             case 'l': args.list_fname = optarg; break;
             case 's': args.split_mnv = 1; break;
+            case 'I': args.info_mode = 1; break;
             case  1 : args.tags[T_SBS96] = optarg; break;
             case  2 : args.tags[T_ID83] = optarg; break;
             case 'h':
@@ -291,8 +295,12 @@ int init(int argc, char **argv, bcf_hdr_t *in, bcf_hdr_t *out)
     {
         if ( !args.enabled[i] ) continue;
         kstring_t hdr = {0,0,0};
-        ksprintf(&hdr, "##FORMAT=<ID=%s,Number=.,Type=String,Description=\"SigProfilerMatrixGenerator %s channel(s) of the ALT allele(s) carried in GT%s\">", args.tags[i], type_names[i],
-            i==T_ID83 ? ", with ':' written as '_' (e.g. 1_Del_C_0 is 1:Del:C:0)" : "");
+        if ( args.info_mode )
+            ksprintf(&hdr, "##INFO=<ID=%s,Number=.,Type=String,Description=\"SigProfilerMatrixGenerator %s channel(s) of the ALT allele%s\">", args.tags[i], type_names[i],
+                i==T_ID83 ? ", with ':' written as '_' (e.g. 1_Del_C_0 is 1:Del:C:0)" : "");
+        else
+            ksprintf(&hdr, "##FORMAT=<ID=%s,Number=.,Type=String,Description=\"SigProfilerMatrixGenerator %s channel(s) of the ALT allele(s) carried in GT%s\">", args.tags[i], type_names[i],
+                i==T_ID83 ? ", with ':' written as '_' (e.g. 1_Del_C_0 is 1:Del:C:0)" : "");
         if ( bcf_hdr_append(out, hdr.s)!=0 ) error("Error: could not add the %s header line\n", args.tags[i]);
         free(hdr.s);
     }
@@ -650,7 +658,12 @@ static int seen_get(bcf1_t *rec, allele_t *al)
 bcf1_t *process(bcf1_t *rec)
 {
     int nals = rec->n_allele;
-    if ( nals < 2 || !args.nsmpl ) return rec;
+    if ( args.info_mode && nals > 2 )
+        error("Error: %s:%"PRIhts_pos" has %d ALT alleles, but --info requires exactly one per record.\n"
+              "       Split multi-allelic records with `bcftools norm -f %s -m-`, or annotate FORMAT by leaving out --info.\n",
+              bcf_seqname(args.hdr_in,rec), rec->pos+1, nals-1, args.fasta_fname);
+    if ( nals < 2 ) return rec;
+    if ( !args.nsmpl && !args.info_mode ) return rec;
     bcf_unpack(rec, BCF_UN_STR);
     if ( !load_chrom(rec) ) return rec;
 
@@ -672,11 +685,50 @@ bcf1_t *process(bcf1_t *rec)
     }
     if ( !any ) return rec;
 
+    const char *chr = bcf_seqname(args.hdr_in, rec);
+    int counting = args.matrix_prefix || args.list_fp;
+    if ( args.info_mode )
+    {
+        allele_t *al = &args.als[1];
+        for (t=0; t<NTYPES; t++)
+        {
+            args.str[t].l = 0;
+            for (k=0; k<al->nlab; k++)
+            {
+                if ( al->lab[k].type!=t ) continue;
+                if ( args.str[t].l ) kputc(',', &args.str[t]);
+                kputs(t==T_SBS96 ? sbs96_labels[al->lab[k].ch] : id83_vcf_labels[al->lab[k].ch], &args.str[t]);
+            }
+            if ( args.str[t].l && bcf_update_info_string(args.hdr_out, rec, args.tags[t], args.str[t].s)!=0 )
+                error("Error: failed to set INFO/%s at %s:%"PRIhts_pos"\n", args.tags[t], chr, rec->pos+1);
+        }
+        if ( !args.nsmpl )
+        {
+            // sites-only: count every record once, in a single column
+            if ( !counting ) return rec;
+            seen_prune(rec);
+            int is = seen_get(rec, al);
+            if ( args.seen[is].seen[0] ) return rec;
+            args.seen[is].seen[0] = 1;
+            for (k=0; k<al->nlab; k++)
+            {
+                lab_t *lab = &al->lab[k];
+                t = lab->type;
+                if ( args.counts[t] ) args.counts[t][lab->ch]++;
+                if ( args.list_fp )
+                    fprintf(args.list_fp, "all\t%s\t%"PRIhts_pos"\t%s\t%s\t%s\t%s\n", chr, lab->pos+1, al->nref.s, al->nalt.s,
+                        type_names[t], t==T_SBS96 ? sbs96_labels[lab->ch] : id83_labels[lab->ch]);
+            }
+            return rec;
+        }
+        if ( !counting ) return rec;
+    }
+
     int ngt = bcf_get_genotypes(args.hdr_in, rec, &args.gt_arr, &args.ngt_arr);
     if ( ngt <= 0 ) return rec;
     int ploidy = ngt / args.nsmpl;
 
-    if ( args.matrix_prefix || args.list_fp )
+    if ( counting )
     {
         seen_prune(rec);
         for (i=1; i<nals; i++)
@@ -691,7 +743,6 @@ bcf1_t *process(bcf1_t *rec)
     }
     int nset[NTYPES] = {0,0};
     for (t=0; t<NTYPES; t++) args.str[t].l = 0;
-    const char *chr = bcf_seqname(args.hdr_in, rec);
 
     for (i=0; i<args.nsmpl; i++)
     {
@@ -736,7 +787,7 @@ bcf1_t *process(bcf1_t *rec)
     }
     for (t=0; t<NTYPES; t++)
     {
-        if ( !nset[t] ) continue;
+        if ( !nset[t] || args.info_mode ) continue;
         for (i=0; i<args.nsmpl; i++) args.fmt_vals[i] = args.str[t].s + args.offs[i*NTYPES+t];
         if ( bcf_update_format_string(args.hdr_out, rec, args.tags[t], (const char**)args.fmt_vals, args.nsmpl)!=0 )
             error("Error: failed to set FORMAT/%s at %s:%"PRIhts_pos"\n", args.tags[t], chr, rec->pos+1);
@@ -753,11 +804,12 @@ static void write_matrix(int t)
     int i, j;
     fprintf(fp, "MutationType");
     for (j=0; j<args.nsmpl; j++) fprintf(fp, "\t%s", args.hdr_in->samples[j]);
+    if ( !args.nsmpl ) fprintf(fp, "\tall");
     fprintf(fp, "\n");
     for (i=0; i<type_nch[t]; i++)
     {
         fprintf(fp, "%s", t==T_SBS96 ? sbs96_labels[i] : id83_labels[i]);
-        for (j=0; j<args.nsmpl; j++) fprintf(fp, "\t%"PRIu64, args.counts[t][(size_t)j*type_nch[t] + i]);
+        for (j=0; j<(args.nsmpl ? args.nsmpl : 1); j++) fprintf(fp, "\t%"PRIu64, args.counts[t][(size_t)j*type_nch[t] + i]);
         fprintf(fp, "\n");
     }
     if ( fclose(fp)!=0 ) error("Error: failed to close %s\n", fname.s);
