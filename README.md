@@ -29,7 +29,7 @@ build it against the same bcftools release you run (bcftools warns on a
 version mismatch).
 
 ```sh
-git clone https://github.com/<you>/bcftools-mutsigs.git
+git clone https://github.com/jluquette/bcftools-mutsigs.git
 cd bcftools-mutsigs
 scripts/get-bcftools.sh 1.25          # downloads and builds bcftools into ./bcftools-src
 make                                  # or: make BCFTOOLS=/path/to/your/built/bcftools-1.25
